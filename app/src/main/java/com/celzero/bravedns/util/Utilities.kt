@@ -15,14 +15,10 @@
  */
 package com.celzero.bravedns.util
 
-import com.celzero.bravedns.util.Logger.LOG_TAG_APP_DB
-import com.celzero.bravedns.util.Logger.LOG_TAG_DOWNLOAD
-import com.celzero.bravedns.util.Logger.LOG_TAG_FIREWALL
-import com.celzero.bravedns.util.Logger.LOG_TAG_UI
-import com.celzero.bravedns.util.Logger.LOG_TAG_VPN
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -37,10 +33,10 @@ import android.graphics.drawable.Drawable
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.Uri
 import android.os.Build
-import android.os.Process
-import androidx.annotation.ChecksSdkIntAtLeast
 import android.os.Looper
+import android.os.Process
 import android.provider.Settings
 import android.text.TextUtils
 import android.text.TextUtils.SimpleStringSplitter
@@ -51,7 +47,9 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityManager
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.annotation.ChecksSdkIntAtLeast
 import androidx.appcompat.content.res.AppCompatResources
+import androidx.core.app.NotificationCompat
 import androidx.core.content.getSystemService
 import androidx.lifecycle.LifecycleCoroutineScope
 import com.celzero.bravedns.BuildConfig
@@ -60,10 +58,10 @@ import com.celzero.bravedns.RethinkDnsApplication.Companion.DEBUG
 import com.celzero.bravedns.database.AppInfoRepository.Companion.NO_PACKAGE_PREFIX
 import com.celzero.bravedns.net.doh.CountryMap
 import com.celzero.bravedns.service.BraveVPNService
-import com.celzero.bravedns.service.DnsLogTracker
 import com.celzero.bravedns.util.Constants.Companion.BUILD_TYPE_ALPHA
 import com.celzero.bravedns.util.Constants.Companion.FLAVOR_FDROID
 import com.celzero.bravedns.util.Constants.Companion.FLAVOR_PLAY
+import com.celzero.bravedns.util.Constants.Companion.FLAVOR_TV
 import com.celzero.bravedns.util.Constants.Companion.FLAVOR_WEBSITE
 import com.celzero.bravedns.util.Constants.Companion.INVALID_UID
 import com.celzero.bravedns.util.Constants.Companion.LOCAL_BLOCKLIST_DOWNLOAD_FOLDER_NAME
@@ -72,6 +70,12 @@ import com.celzero.bravedns.util.Constants.Companion.PKG_NAME_PLAY_STORE
 import com.celzero.bravedns.util.Constants.Companion.REMOTE_BLOCKLIST_DOWNLOAD_FOLDER_NAME
 import com.celzero.bravedns.util.Constants.Companion.UNSPECIFIED_IP_IPV4
 import com.celzero.bravedns.util.Constants.Companion.UNSPECIFIED_IP_IPV6
+import com.celzero.bravedns.util.Logger.LOG_TAG_APP_DB
+import com.celzero.bravedns.util.Logger.LOG_TAG_APP_UPDATE
+import com.celzero.bravedns.util.Logger.LOG_TAG_DOWNLOAD
+import com.celzero.bravedns.util.Logger.LOG_TAG_FIREWALL
+import com.celzero.bravedns.util.Logger.LOG_TAG_UI
+import com.celzero.bravedns.util.Logger.LOG_TAG_VPN
 import com.google.common.net.InternetDomainName
 import com.google.gson.JsonParser
 import inet.ipaddr.HostName
@@ -92,7 +96,6 @@ import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -364,7 +367,12 @@ object Utilities {
                     showToastForApplication(context, message, toastLength, isMainThread)
                 }
                 else -> {
-                    handleUnsupportedContext(context, message, toastLength, isMainThread)
+                    val appCtx = context.applicationContext
+                    if (appCtx is android.app.Application) {
+                        showToastForApplication(appCtx, message, toastLength, isMainThread)
+                    } else {
+                        handleUnsupportedContext(context, message, toastLength, isMainThread)
+                    }
                 }
             }
         } catch (e: IllegalStateException) {
@@ -443,6 +451,25 @@ object Utilities {
             // after install
             Logger.w(LOG_TAG_APP_DB, "app not found ${ctx.packageName}" + e.message, e)
             return true
+        }
+    }
+
+    // 0 when the update time cannot be read
+    fun getSelfLastUpdateTime(ctx: Context): Long {
+        return try {
+            val info =
+                if (isAtleastT()) {
+                    ctx.packageManager.getPackageInfo(
+                        ctx.packageName,
+                        PackageManager.PackageInfoFlags.of(0)
+                    )
+                } else {
+                    ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+                }
+            info.lastUpdateTime
+        } catch (e: Exception) {
+            Logger.w(LOG_TAG_APP_DB, "err reading lastUpdateTime: ${e.message}")
+            0L
         }
     }
 
@@ -723,6 +750,10 @@ object Utilities {
         return BuildConfig.FLAVOR_releaseChannel == FLAVOR_FDROID
     }
 
+    fun isTvFlavour(): Boolean {
+        return BuildConfig.FLAVOR_releaseType == FLAVOR_TV
+    }
+
     fun isWebsiteFlavour(): Boolean {
         return BuildConfig.FLAVOR_releaseChannel == FLAVOR_WEBSITE
     }
@@ -755,6 +786,30 @@ object Utilities {
     /** Returns true when the app is built with the "alpha" build type. */
     fun isAlphaBuild(): Boolean {
         return BuildConfig.BUILD_TYPE == BUILD_TYPE_ALPHA
+    }
+
+    /**
+     * Takes the user to this app's Play Store listing; last-resort path when the
+     * in-app update API fails. Falls back to the web listing, then a toast.
+     */
+    fun openPlayStorePage(activity: android.app.Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val listing = "market://details?id=${activity.packageName}"
+        try {
+            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(listing)))
+        } catch (e: ActivityNotFoundException) {
+            Logger.w(LOG_TAG_APP_UPDATE, "no handler for $listing, trying web listing")
+            try {
+                activity.startActivity(
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://play.google.com/store/apps/details?id=${activity.packageName}")
+                    )
+                )
+            } catch (e: ActivityNotFoundException) {
+                showToastUiCentered(activity, activity.getString(R.string.no_browser_error), Toast.LENGTH_SHORT)
+            }
+        }
     }
 
     /**
@@ -910,19 +965,20 @@ object Utilities {
         }
     }
 
-    // https://medium.com/androiddevelopers/all-about-pendingintents-748c8eb8619
+    // medium.com/androiddevelopers/all-about-pendingintents-748c8eb8619
     fun getActivityPendingIntent(
         context: Context,
         intent: Intent,
         flag: Int,
-        mutable: Boolean
+        mutable: Boolean,
+        requestCode: Int = 0
     ): PendingIntent {
         return if (isAtleastS()) {
             val sFlag = flag or if (mutable) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE
-            PendingIntent.getActivity(context, 0, intent, sFlag)
+            PendingIntent.getActivity(context, requestCode, intent, sFlag)
         } else {
             val sFlag = flag or PendingIntent.FLAG_IMMUTABLE
-            PendingIntent.getActivity(context, 0, intent, sFlag)
+            PendingIntent.getActivity(context, requestCode, intent, sFlag)
         }
     }
 
@@ -940,6 +996,17 @@ object Utilities {
             val sFlag = flag or PendingIntent.FLAG_IMMUTABLE
             PendingIntent.getBroadcast(context, requestCode, intent, sFlag)
         }
+    }
+
+    // no-op below API 31; on S+ the action fires only after the device is unlocked
+    fun getNotificationAction(
+        title: String,
+        intent: PendingIntent,
+        authRequired: Boolean = false
+    ): NotificationCompat.Action {
+        return NotificationCompat.Action.Builder(R.drawable.ic_notification_icon, title, intent)
+            .setAuthenticationRequired(authRequired)
+            .build()
     }
 
     fun getRemoteBlocklistStamp(url: String): String {
@@ -996,8 +1063,8 @@ object Utilities {
     private fun getLinkProperties(context: Context): LinkProperties? {
         val connectivityManager =
             context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val activeNetwork = connectivityManager.activeNetwork ?: return null
-        return connectivityManager.getLinkProperties(activeNetwork)
+        val activeNetwork = connectivityManager.safeActiveNetwork() ?: return null
+        return connectivityManager.safeGetLinkProperties(activeNetwork)
     }
 
     fun removeBeginningTrailingCommas(value: String): String {
@@ -1165,6 +1232,23 @@ object Utilities {
                 buttonContainer.gravity = Gravity.END
             }
         }
+    }
+
+    /**
+     * Returns an [Intent] targeting the platform entry activity (`TvHomeActivity` on Android TV
+     * builds, [com.celzero.bravedns.ui.activity.AppLockActivity] on phone/tablet builds).
+     * Notification and `VpnService.Builder.setConfigureIntent` callers in shared `main` must use
+     * this rather than referencing `AppLockActivity` directly because `AppLockActivity` is not
+     * declared in the TV manifest.
+     */
+    fun getMainActivityIntent(context: Context): Intent {
+        if (isTvFlavour()) {
+            return Intent().setClassName(
+                context.packageName,
+                "com.celzero.bravedns.tv.ui.TvHomeActivity"
+            )
+        }
+        return Intent(context, com.celzero.bravedns.ui.activity.AppLockActivity::class.java)
     }
 
 }

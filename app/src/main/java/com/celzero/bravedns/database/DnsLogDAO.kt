@@ -58,6 +58,11 @@ interface DnsLogDAO {
     fun getDnsLogsForRpn(rpnDnsId: String): PagingSource<Int, DnsLog>
 
     @Query(
+        "select * from DNSLogs where proxyId = :proxyId or (',' || proxyId || ',') like :csvToken order by id desc LIMIT $MAX_LOGS"
+    )
+    fun getDnsLogsForProxy(proxyId: String, csvToken: String): PagingSource<Int, DnsLog>
+
+    @Query(
         "select * from DNSLogs where isBlocked = 0 and blockLists = '' order by id desc LIMIT $MAX_LOGS"
     )
     fun getAllowedDnsLogs(): PagingSource<Int, DnsLog>
@@ -70,10 +75,18 @@ interface DnsLogDAO {
     @Query("select * from DNSLogs where isBlocked = 1 order by id desc LIMIT $MAX_LOGS")
     fun getBlockedDnsLogs(): PagingSource<Int, DnsLog>
 
+    @Query("select * from DNSLogs where isBlocked = 1 and uid = :uid order by id desc LIMIT $MAX_LOGS")
+    fun getBlockedDnsLogs(uid: Int): PagingSource<Int, DnsLog>
+
     @Query(
         "select * from DNSLogs where (queryStr like :searchString or responseIps like :searchString or flag = :searchString or appName like :searchString) and isBlocked = 1 order by id desc LIMIT $MAX_LOGS"
     )
     fun getBlockedDnsLogsByName(searchString: String): PagingSource<Int, DnsLog>
+
+    @Query(
+        "select * from DNSLogs where (queryStr like :searchString or responseIps like :searchString or flag = :searchString or appName like :searchString) and isBlocked = 1 and uid = :uid order by id desc LIMIT $MAX_LOGS"
+    )
+    fun getBlockedDnsLogsByName(searchString: String, uid: Int): PagingSource<Int, DnsLog>
 
     @Query(
         "select * from DNSLogs where isBlocked = 0 and blockLists != '' order by id desc LIMIT $MAX_LOGS"
@@ -109,6 +122,20 @@ interface DnsLogDAO {
         "SELECT uid AS uid, MAX(time) AS lastBlocked, COUNT(*) AS count FROM DNSLogs WHERE isBlocked = 1 AND time > :time GROUP BY uid ORDER BY lastBlocked DESC LIMIT 10"
     )
     suspend fun getRecentlyBlockedDnsApps(time: Long): List<BlockedDnsAppResult>
+
+    @Query(
+        "SELECT uid AS uid, MAX(time) AS lastBlocked, COUNT(*) AS count FROM DNSLogs WHERE isBlocked = 1 AND time > :time GROUP BY uid ORDER BY lastBlocked DESC"
+    )
+    suspend fun getAllRecentlyBlockedDnsApps(time: Long): List<BlockedDnsAppResult>
+
+    @Query(
+        "SELECT uid AS uid, queryStr AS domain, MAX(time) AS lastBlocked, COUNT(*) AS count " +
+            "FROM DNSLogs " +
+            "WHERE isBlocked = 1 AND time > :time AND queryStr != '' " +
+            "GROUP BY uid, queryStr " +
+            "ORDER BY lastBlocked DESC"
+    )
+    suspend fun getAllRecentlyBlockedDnsDomains(time: Long): List<BlockedDnsDomainResult>
 
     @Query(
         "SELECT uid AS uid, MAX(time) AS lastBlocked, COUNT(*) AS count FROM DNSLogs WHERE isBlocked = 1 AND time > :time GROUP BY uid ORDER BY lastBlocked DESC"
@@ -178,10 +205,20 @@ interface DnsLogDAO {
         "select queryStr as label, count(id) as total, sum(case when isBlocked then 1 else 0 end) as blocked, max(time) as lastSeen, substr(max(printf('%016d', time) || flag), 17) as flag from DNSLogs where time >= :start and time < :end and uid = :uid and queryStr != '' group by queryStr order by total desc limit :limit"
     )
     suspend fun getDomainActivityForUid(start: Long, end: Long, uid: Int, limit: Int): List<DomainActivityRow>
+
+    @Query("select * from DNSLogs where substr(msg, 1, length(:prefix)) = :prefix order by id desc limit 1")
+    suspend fun getByCidPrefix(prefix: String): DnsLog?
 }
 
 data class BlockedDnsAppResult(
     val uid: Int,
+    val lastBlocked: Long,
+    val count: Int
+)
+
+data class BlockedDnsDomainResult(
+    val uid: Int,
+    val domain: String,
     val lastBlocked: Long,
     val count: Int
 )

@@ -15,36 +15,39 @@
  */
 package com.celzero.bravedns.ui.activity
 
-import com.celzero.bravedns.util.Logger
-import com.celzero.bravedns.util.Logger.LOG_TAG_UI
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
 import android.widget.Toast
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import by.kirich1409.viewbindingdelegate.viewBinding
 import com.celzero.bravedns.R
-import com.celzero.bravedns.databinding.ActivityRpnWinProxyDetailBinding
 import com.celzero.bravedns.service.DomainRulesManager
 import com.celzero.bravedns.service.IpRulesManager
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.ProxyManager
 import com.celzero.bravedns.ui.BaseActivity
+import com.celzero.bravedns.util.Logger
+import com.celzero.bravedns.util.Logger.LOG_TAG_UI
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.Themes.Companion.getCurrentTheme
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.isAtleastQ
 import com.celzero.bravedns.util.handleFrostEffectIfNeeded
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.celzero.bravedns.ui.compose.wireguard.WgAlertDialogBuilder as MaterialAlertDialogBuilder
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.rpnconfig.RpnWinState
+import com.celzero.bravedns.ui.compose.rpnconfig.RpnWinContent
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.android.ext.android.inject
 
-class RpnWinProxyDetailsActivity: BaseActivity(R.layout.activity_rpn_win_proxy_detail) {
+class RpnWinProxyDetailsActivity: BaseActivity() {
 
-    private val b by viewBinding(ActivityRpnWinProxyDetailBinding::bind)
+    private val b = RpnWinState()
     private val persistentState by inject<PersistentState>()
 
     private lateinit var cc: String
@@ -63,6 +66,7 @@ class RpnWinProxyDetailsActivity: BaseActivity(R.layout.activity_rpn_win_proxy_d
         theme.applyStyle(getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
         super.onCreate(savedInstanceState)
 
+
         handleFrostEffectIfNeeded(persistentState.theme)
 
         if (isAtleastQ()) {
@@ -71,6 +75,11 @@ class RpnWinProxyDetailsActivity: BaseActivity(R.layout.activity_rpn_win_proxy_d
             window.isNavigationBarContrastEnforced = false
         }
 
+        setContentView(ComposeView(this).apply {
+            id = android.R.id.primary
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { RethinkTheme { RpnWinContent(b) } }
+        })
         initViews()
         initClickListeners()
     }
@@ -90,6 +99,7 @@ class RpnWinProxyDetailsActivity: BaseActivity(R.layout.activity_rpn_win_proxy_d
         // get ips which are part of this proxy
         // get domains which are part of this proxy
         io {
+            ProxyManager.ensureLoaded()
             val apps = ProxyManager.getAppsCountForProxy(cc)
             val ipCount = IpRulesManager.getRulesCountByCC(cc)
             val domainCount = DomainRulesManager.getRulesCountByCC(cc)

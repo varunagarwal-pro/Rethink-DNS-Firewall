@@ -36,7 +36,6 @@ import com.celzero.bravedns.data.AppConfig
 import com.celzero.bravedns.download.BlocklistDownloadHelper
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.RethinkBlocklistManager
-import com.celzero.bravedns.ui.activity.AppLockActivity
 import com.celzero.bravedns.util.Constants
 import com.celzero.bravedns.util.Constants.Companion.INIT_TIME_MS
 import com.celzero.bravedns.util.Constants.Companion.LOCAL_BLOCKLIST_DOWNLOAD_FOLDER_NAME
@@ -46,6 +45,7 @@ import com.celzero.bravedns.util.Utilities.blocklistDownloadBasePath
 import com.celzero.bravedns.util.Utilities.calculateMd5
 import com.celzero.bravedns.util.Utilities.getTagValueFromJson
 import com.celzero.bravedns.util.Utilities.tempDownloadBasePath
+import com.celzero.bravedns.util.notifySafely
 import okhttp3.ResponseBody
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -537,7 +537,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
     private fun getPendingIntent(context: Context): PendingIntent {
         return Utilities.getActivityPendingIntent(
             context,
-            Intent(context, AppLockActivity::class.java),
+            Utilities.getMainActivityIntent(context),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             mutable = false
         )
@@ -545,7 +545,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
 
     private fun showNotification(context: Context) {
         getNotificationManager(context)
-            .notify(
+            .notifySafely(
                 DOWNLOAD_NOTIFICATION_TAG,
                 DOWNLOAD_NOTIFICATION_ID,
                 getBuilder(context).build()
@@ -567,7 +567,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
             .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
         builder.setProgress(max, cur, forever)
         getNotificationManager(context)
-            .notify(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
+            .notifySafely(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
     }
 
     private fun notifyProcessing(context: Context) {
@@ -579,7 +579,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
         // indeterminate spinner while files are being verified/validated
         builder.setProgress(0, 0, true)
         getNotificationManager(context)
-            .notify(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
+            .notifySafely(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
     }
 
     private fun notifyDownloadFailure(context: Context) {
@@ -595,7 +595,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
         builder.setProgress(0, 0, false)
         builder.setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
         getNotificationManager(context)
-            .notify(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
+            .notifySafely(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
     }
 
     private fun notifyDownloadSuccess(context: Context) {
@@ -611,7 +611,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
         builder.setProgress(0, 0, false)
         builder.setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
         getNotificationManager(context)
-            .notify(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
+            .notifySafely(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
     }
 
     private fun notifyDownloadCancelled(context: Context) {
@@ -627,7 +627,7 @@ class LocalBlocklistCoordinator(val context: Context, workerParams: WorkerParame
         builder.setProgress(0, 0, false)
         builder.setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
         getNotificationManager(context)
-            .notify(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
+            .notifySafely(DOWNLOAD_NOTIFICATION_TAG, DOWNLOAD_NOTIFICATION_ID, builder.build())
     }
 
     private fun clear(timestamp: Long) {

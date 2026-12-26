@@ -9,8 +9,6 @@
  */
 package com.celzero.bravedns.tv.ui.common
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,59 +17,29 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
-import com.celzero.bravedns.tv.ui.common.Surface
-import androidx.tv.material3.SurfaceDefaults
+import androidx.tv.material3.Switch
+import androidx.tv.material3.SwitchDefaults
 import androidx.tv.material3.Text
+import com.celzero.bravedns.tv.ui.theme.TvColors
+import com.celzero.bravedns.tv.ui.theme.TvSizes
+import com.celzero.bravedns.tv.ui.theme.TvSpacing
+import com.celzero.bravedns.tv.ui.theme.TvSurfaceStyles
 
 /**
- * A focusable, click-to-toggle setting row used by Firewall and
- * Settings screens.
+ * A focusable, click-to-toggle setting row used by Firewall and Settings screens.
  *
- * Designed for ten-foot UX:
- *
- *  * Whole row is a single D-pad-focusable Surface — no separate
- *    Switch widget to land on. Pressing Enter / D-pad-center toggles
- *    the value.
- *  * Currently-on state is rendered as a filled check tile on the
- *    trailing side; off state is an empty outlined tile. Easier to
- *    parse at distance than a small material Switch.
- *  * Focused state lifts the row (Surface elevation) and shifts to
- *    the primary container colour so a glanceable selection ring is
- *    visible from a sofa.
- *
- * The composable keeps a local mirror of [checked] so the toggle
- * feels instant even when the backing store ([onCheckedChange])
- * commits asynchronously (e.g. `PersistentState` write that touches
- * SharedPreferences off-thread).
- *
- * @param title short label, e.g. "Block UDP". ≤ ~40 chars.
- * @param description optional sub-line explaining the effect at 10 ft.
- * @param checked current persisted value.
- * @param onCheckedChange invoked with the new value when the user
- *   activates the row. Callee is responsible for persistence and any
- *   side-effects (recount, restart tunnel, …).
- * @param enabled when false the row is dimmed and non-interactive.
- * @param leadingIcon optional icon shown on the start side; helps users
- *   pattern-match the row from across the room.
+ * Keeps row surfaces on calm neutral graphite while reserving the Rethink brand
+ * accent strictly for the active Switch track.
  */
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -82,54 +50,57 @@ fun SettingToggleRow(
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
     leadingIcon: ImageVector? = null,
+    leadingIconRes: Int? = null,
     modifier: Modifier = Modifier,
 ) {
-    // Mirror prop into local state so taps feel instant; resync if
-    // [checked] changes from above (e.g. a refresh).
-    var localChecked by remember(checked) { mutableStateOf(checked) }
+    val iconTint = when {
+        !enabled -> TvColors.DisabledContent
+        checked -> TvColors.OnSurface
+        else -> TvColors.OnSurfaceVariant
+    }
 
     Surface(
-        onClick = {
-            val next = !localChecked
-            localChecked = next
-            onCheckedChange(next)
-        },
+        onClick = { onCheckedChange(!checked) },
         enabled = enabled,
-        shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(12.dp)),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            focusedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-            focusedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            pressedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-            pressedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-        ),
+        shape = TvSurfaceStyles.interactiveShape(),
+        colors = TvSurfaceStyles.checkedRowColors(checked),
+        border = TvSurfaceStyles.interactiveBorder(restingColor = TvColors.BorderVariant),
+        scale = TvSurfaceStyles.expressiveScale(),
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = TvSpacing.RowGap / 2 + 2.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(
+                    horizontal = TvSpacing.ContentHorizontal,
+                    vertical = TvSpacing.ContentVertical,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (leadingIcon != null) {
-                Icon(
-                    imageVector = leadingIcon,
-                    contentDescription = null,
-                    modifier = Modifier.size(28.dp),
-                )
-                Spacer(Modifier.width(16.dp))
+            if (leadingIcon != null || leadingIconRes != null) {
+                if (leadingIcon != null) {
+                    Icon(
+                        imageVector = leadingIcon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(TvSizes.LeadingIcon),
+                    )
+                } else if (leadingIconRes != null) {
+                    Icon(
+                        painter = painterResource(leadingIconRes),
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(TvSizes.LeadingIcon),
+                    )
+                }
+                Spacer(Modifier.width(TvSpacing.IconTextGap))
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                    ),
+                    style = MaterialTheme.typography.titleMedium,
                 )
                 if (!description.isNullOrBlank()) {
                     Spacer(Modifier.height(4.dp))
@@ -140,65 +111,41 @@ fun SettingToggleRow(
                     )
                 }
             }
-            Spacer(Modifier.width(20.dp))
-            ToggleStateTile(checked = localChecked)
+            Spacer(Modifier.width(TvSpacing.ContentHorizontal))
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                enabled = enabled,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = TvColors.OnPrimary,
+                    checkedTrackColor = TvColors.Primary,
+                    checkedBorderColor = TvColors.Primary,
+                    uncheckedThumbColor = TvColors.OnSurfaceVariant,
+                    uncheckedTrackColor = TvColors.SurfaceContainerHighest,
+                    uncheckedBorderColor = TvColors.Border,
+                ),
+            )
         }
     }
 }
 
 /**
- * Visual indicator that replaces the small material Switch widget.
- * At 10 ft a 44 dp filled circle with a check is far easier to parse
- * than an animated thumb.
- */
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun ToggleStateTile(checked: Boolean) {
-    val container = if (checked) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.surface
-    }
-    Surface(
-        shape = CircleShape,
-        colors = SurfaceDefaults.colors(containerColor = container),
-        modifier = Modifier.size(44.dp),
-    ) {
-        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            if (checked) {
-                Icon(
-                    imageVector = Icons.Filled.Check,
-                    contentDescription = "On",
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(28.dp),
-                )
-            } else {
-                Text(
-                    text = "Off",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelSmall,
-                )
-            }
-        }
-    }
-}
-
-/**
- * Group header for a stack of [SettingToggleRow]s. Use to separate
- * unrelated toggle sections within the same screen.
+ * Calm group header for a stack of [SettingToggleRow]s.
  */
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun SettingSectionHeader(text: String, modifier: Modifier = Modifier) {
-    Text(
-        text = text.uppercase(),
-        color = MaterialTheme.colorScheme.primary,
-        style = MaterialTheme.typography.labelLarge.copy(
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.5.sp,
-        ),
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
             .fillMaxWidth()
-            .padding(top = 16.dp, bottom = 8.dp, start = 4.dp),
-    )
+            .padding(top = TvSpacing.GroupGap, bottom = TvSpacing.HeaderGap, start = 2.dp),
+    ) {
+        Text(
+            text = text,
+            color = TvColors.OnSurfaceVariant,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
 }

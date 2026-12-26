@@ -15,34 +15,29 @@
  */
 package com.celzero.bravedns.ui.activity
 
-import com.celzero.bravedns.util.Logger
-import com.celzero.bravedns.util.Logger.LOG_TAG_UI
+import androidx.activity.compose.setContent
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.networksettings.*
+import com.celzero.bravedns.ui.compose.wireguard.WgControlState
+
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
-import android.view.LayoutInflater
 import android.view.View
-import android.view.ViewGroup
-import android.widget.ArrayAdapter
-import android.widget.CompoundButton
-import android.widget.LinearLayout
-import android.widget.SeekBar
+import com.celzero.bravedns.ui.compose.wireguard.WgControlState as CompoundButton
+import com.celzero.bravedns.ui.compose.networksettings.NetworkSeekState as SeekBar
 import android.widget.Toast
-import androidx.appcompat.widget.AppCompatImageView
-import androidx.appcompat.widget.AppCompatRadioButton
-import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import by.kirich1409.viewbindingdelegate.viewBinding
 import com.celzero.bravedns.R
 import com.celzero.bravedns.data.AppConfig
 import com.celzero.bravedns.database.EventSource
-import com.celzero.bravedns.rpnproxy.RpnProxyManager
 import com.celzero.bravedns.database.EventType
 import com.celzero.bravedns.database.Severity
-import com.celzero.bravedns.databinding.ActivityTunnelSettingsBinding
+import com.celzero.bravedns.rpnproxy.RpnProxyManager
 import com.celzero.bravedns.service.EventLogger
 import com.celzero.bravedns.service.FirewallManager
 import com.celzero.bravedns.service.PersistentState
@@ -52,6 +47,9 @@ import com.celzero.bravedns.ui.bottomsheet.RethinkInRethinkWarningBottomSheet
 import com.celzero.bravedns.ui.dialog.NetworkReachabilityDialog
 import com.celzero.bravedns.util.Constants
 import com.celzero.bravedns.util.InternetProtocol
+import com.celzero.bravedns.util.Logger
+import com.celzero.bravedns.util.Logger.LOG_TAG_UI
+import com.celzero.bravedns.util.NewSettingsManager
 import com.celzero.bravedns.util.SnackbarHelper
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.UIUtils
@@ -59,19 +57,21 @@ import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.isAtleastQ
 import com.celzero.bravedns.util.Utilities.showToastUiCentered
 import com.celzero.bravedns.util.handleFrostEffectIfNeeded
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.celzero.bravedns.ui.compose.networksettings.NetworkAlertDialogBuilder as MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 import java.util.concurrent.TimeUnit
 
-class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
-    private val b by viewBinding(ActivityTunnelSettingsBinding::bind)
+class TunnelSettingsActivity : BaseActivity() {
+    private val b by lazy { TunnelSettingsState(this) }
     private val persistentState by inject<PersistentState>()
     private val appConfig by inject<AppConfig>()
     private val eventLogger by inject<EventLogger>()
 
     companion object {
+        const val EXTRA_OPEN_BOOTSTRAP_DNS = "open_bootstrap_dns"
+
         // Time conversion constants
         private const val SECONDS_PER_MINUTE = 60
         private const val SECONDS_PER_HOUR = 3600
@@ -111,6 +111,7 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
         theme.applyStyle(Themes.getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
         //setTheme(Themes.getCurrentTheme(isDarkThemeOn(), persistentState.theme))
         super.onCreate(savedInstanceState)
+        setContent { RethinkTheme { NetworkSettingsScreen(b.layout) } }
 
         handleFrostEffectIfNeeded(persistentState.theme)
 
@@ -122,9 +123,37 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
 
         initView()
         setupClickListeners()
+        handleOpenBootstrapDnsIntentIfNeeded(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenBootstrapDnsIntentIfNeeded(intent)
+    }
+
+    private fun handleOpenBootstrapDnsIntentIfNeeded(launchIntent: Intent?) {
+        if (launchIntent?.getBooleanExtra(EXTRA_OPEN_BOOTSTRAP_DNS, false) == true) {
+            launchIntent.removeExtra(EXTRA_OPEN_BOOTSTRAP_DNS)
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed) {
+                    showDefaultDnsDialog()
+                }
+            }
+        }
     }
 
     /** Returns true when the system is in dark mode. */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        b.saveChecks(outState)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        b.restoreChecks(savedInstanceState)
+    }
+
     private fun Context.isDarkThemeOn(): Boolean {
         return resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
             Configuration.UI_MODE_NIGHT_YES
@@ -134,6 +163,13 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
     override fun onResume() {
         super.onResume()
         handleLockdownModeIfNeeded()
+        showNewBadgeIfNeeded()
+    }
+
+    private fun showNewBadgeIfNeeded() {
+        val showBadge =
+            NewSettingsManager.shouldShowBadge(NewSettingsManager.EXCLUDE_CARRIER_IPS_SETTING)
+        b.genSettingsCarrierIpsTxt.setBadgeDotVisible(showBadge)
     }
 
     /** Hydrates all tunnel-setting rows (switches, labels, visibility) from [persistentState]. */
@@ -147,6 +183,8 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
         b.settingsActivityAllNetworkSwitch.isChecked = persistentState.useMultipleNetworks
         // route lan traffic
         b.settingsActivityLanTrafficSwitch.isChecked = persistentState.privateIps
+        // do not route the carrier's wi-fi calling ips
+        b.settingsActivityCarrierIpsSwitch.isChecked = persistentState.excludeCarrierIps
         // allow apps to bypass the tunnel
         b.settingsActivityAllowBypassSwitch.isChecked = persistentState.allowBypass
         b.settingsActivityAllowBypassProgress.visibility = View.GONE
@@ -379,6 +417,30 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
             logEvent(
                 "route lan traffic",
                 "Route LAN traffic: $checked"
+            )
+        }
+
+        b.settingsActivityCarrierIpsRl.setOnClickListener {
+            NewSettingsManager.markSettingSeen(NewSettingsManager.EXCLUDE_CARRIER_IPS_SETTING)
+            b.genSettingsCarrierIpsTxt.setBadgeDotVisible(false)
+            b.settingsActivityCarrierIpsSwitch.isChecked =
+                !b.settingsActivityCarrierIpsSwitch.isChecked
+        }
+
+        b.settingsActivityCarrierIpsSwitch.setOnCheckedChangeListener {
+                _: CompoundButton,
+                checked: Boolean ->
+            NewSettingsManager.markSettingSeen(NewSettingsManager.EXCLUDE_CARRIER_IPS_SETTING)
+            b.genSettingsCarrierIpsTxt.setBadgeDotVisible(false)
+            persistentState.excludeCarrierIps = checked
+            b.settingsActivityCarrierIpsSwitch.isEnabled = false
+
+            Utilities.delay(TimeUnit.SECONDS.toMillis(1L), lifecycleScope) {
+                b.settingsActivityCarrierIpsSwitch.isEnabled = true
+            }
+            logEvent(
+                "exclude carrier ips",
+                "Exclude carrier IPs: $checked"
             )
         }
 
@@ -756,23 +818,7 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
             NetworkPolicyOption(conservativeTxt, getString(R.string.vpn_policy_fixed_desc))
         )
         var currentSelection = persistentState.vpnBuilderPolicy
-        val adapter = object : ArrayAdapter<NetworkPolicyOption>(
-            this, R.layout.item_network_policy, R.id.policyTitle, options
-        ) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val view = super.getView(position, convertView, parent)
-                val titleView = view.findViewById<AppCompatTextView>(R.id.policyTitle)
-                val descView = view.findViewById<AppCompatTextView>(R.id.policyDesc)
-                val radio = view.findViewById<AppCompatRadioButton>(R.id.radioButton)
-
-                val item = getItem(position)
-                titleView.text = item?.title
-                descView.text = item?.description
-                radio.isChecked = position == currentSelection
-
-                return view
-            }
-        }
+        val adapter = NetworkPolicyAdapter(options.map { it.title to it.description }) { currentSelection }
 
         val builder = MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
             .setTitle(getString(R.string.vpn_policy_title))
@@ -781,7 +827,7 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
                 if (currentSelection == POLICY_FIXED) {
                     // enable experimental settings prompt
                     if (persistentState.enableStabilityDependentSettings()) {
-                        SnackbarHelper.showStabilityProgram(b.root, persistentState)
+                        SnackbarHelper.showStabilityProgram(window.decorView, persistentState)
                     }
                 }
                 saveNetworkPolicy(which)
@@ -989,7 +1035,7 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
             // enable experimental-dependent settings for ALWAYSv46 (experimental)
             if (protocolType.id == InternetProtocol.ALWAYSv46.id) {
                 if (persistentState.enableStabilityDependentSettings()) {
-                    SnackbarHelper.showStabilityProgram(b.root, persistentState)
+                    SnackbarHelper.showStabilityProgram(window.decorView, persistentState)
                 }
             }
 
@@ -1059,19 +1105,15 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
             uiCtx {
                 if (isFinishing || isDestroyed) return@uiCtx
 
-                val dialogView = LayoutInflater.from(this@TunnelSettingsActivity)
-                    .inflate(R.layout.dialog_lockdown_check, null)
-
-                val subtitle = dialogView.findViewById<AppCompatTextView>(R.id.lockdown_check_subtitle)
-                val itemsContainer = dialogView.findViewById<LinearLayout>(R.id.lockdown_check_items_container)
-                val allOkText = dialogView.findViewById<AppCompatTextView>(R.id.lockdown_check_all_ok)
-                val divider = dialogView.findViewById<View>(R.id.lockdown_check_divider)
-                val disableRow = dialogView.findViewById<LinearLayout>(R.id.lockdown_check_disable_row)
-                val disableLabel = dialogView.findViewById<AppCompatTextView>(R.id.lockdown_check_disable_label)
-                val disableDesc = dialogView.findViewById<AppCompatTextView>(R.id.lockdown_check_disable_desc)
-                val disableSwitch = dialogView.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(
-                    R.id.lockdown_check_disable_switch
-                )
+                val dialogView = LockdownDialogState(this@TunnelSettingsActivity)
+                val items = mutableListOf<NetworkNode>()
+                val subtitle = dialogView.lockdownCheckSubtitle
+                val allOkText = dialogView.lockdownCheckAllOk
+                val divider = dialogView.lockdownCheckDivider
+                val disableRow = dialogView.lockdownCheckDisableRow
+                val disableLabel = dialogView.lockdownCheckDisableLabel
+                val disableDesc = dialogView.lockdownCheckDisableDesc
+                val disableSwitch = dialogView.lockdownCheckDisableSwitch
 
                 subtitle.text = getString(R.string.lockdown_check_dialog_subtitle)
                 disableLabel.text = getString(R.string.lockdown_check_disable_switch)
@@ -1081,32 +1123,30 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
                 val redColor = UIUtils.fetchColor(this@TunnelSettingsActivity, R.attr.accentBad)
 
                 for (check in checks) {
-                    val itemView = LayoutInflater.from(this@TunnelSettingsActivity)
-                        .inflate(R.layout.item_lockdown_check, itemsContainer, false)
-
-                    val icon = itemView.findViewById<AppCompatImageView>(R.id.lockdown_check_item_icon)
-                    val label = itemView.findViewById<AppCompatTextView>(R.id.lockdown_check_item_label)
-                    val desc = itemView.findViewById<AppCompatTextView>(R.id.lockdown_check_item_desc)
-                    val status = itemView.findViewById<AppCompatTextView>(R.id.lockdown_check_item_status)
+                    val itemView = LockdownItemState(this@TunnelSettingsActivity)
+                    val icon = itemView.lockdownCheckItemIcon
+                    val label = itemView.lockdownCheckItemLabel
+                    val desc = itemView.lockdownCheckItemDesc
+                    val status = itemView.lockdownCheckItemStatus
 
                     label.text = check.label
                     desc.text = check.description
 
                     if (check.hasConflict) {
                         icon.setImageResource(R.drawable.ic_cross_accent)
-                        icon.imageTintList = ColorStateList.valueOf(redColor)
+                        icon.textColor = redColor
                         status.text = getString(R.string.lockdown_check_conflict)
                         status.setTextColor(redColor)
-                        status.background = createChipBackground(redColor)
+                        status.backgroundColor = redColor
                     } else {
                         icon.setImageResource(R.drawable.ic_check_circle)
-                        icon.imageTintList = ColorStateList.valueOf(greenColor)
+                        icon.textColor = greenColor
                         status.text = getString(R.string.lockdown_check_ok)
                         status.setTextColor(greenColor)
-                        status.background = createChipBackground(greenColor)
+                        status.backgroundColor = greenColor
                     }
 
-                    itemsContainer.addView(itemView)
+                    items.add(itemView.layout)
                 }
 
                 if (!hasConflicts) {
@@ -1118,7 +1158,7 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
 
                 val dialog = MaterialAlertDialogBuilder(this@TunnelSettingsActivity, R.style.App_Dialog_NoDim)
                     .setTitle(getString(R.string.lockdown_check_dialog_title))
-                    .setView(dialogView)
+                    .setContent { NetworkContent(dialogView.layout, extraChildren = mapOf(dialogView.lockdownCheckItemsContainer to items), scrollContainer = false) }
                     .setPositiveButton(getString(R.string.lockdown_check_apply)) { d, _ ->
                         if (hasConflicts && disableSwitch.isChecked) {
                             disableConflictingOptions(checks)
@@ -1325,7 +1365,6 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
 
     private fun disableConflictingOptions(checks: List<LockdownCheckItem>) {
         io {
-            var proxiesRemoved = false
             for (check in checks) {
                 if (!check.hasConflict) continue
                 when (check.type) {
@@ -1340,26 +1379,13 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
                         appConfig.enableRethinkDnsPlus()
                     }
                     CheckType.ORBOT -> {
-                        if (!proxiesRemoved) {
-                            appConfig.removeAllProxies()
-                            proxiesRemoved = true
-                        }
+                        appConfig.removeProxy(AppConfig.ProxyType.NONE, AppConfig.ProxyProvider.ORBOT)
                     }
                     CheckType.HTTP_PROXY -> {
-                        if (!proxiesRemoved) {
-                            val pt = AppConfig.ProxyType.valueOf(appConfig.getProxyType())
-                            val pp = AppConfig.ProxyProvider.valueOf(appConfig.getProxyProvider())
-                            appConfig.removeProxy(pt, pp)
-                            proxiesRemoved = true
-                        }
+                        appConfig.removeProxy(AppConfig.ProxyType.HTTP, AppConfig.ProxyProvider.CUSTOM)
                     }
                     CheckType.SOCKS5 -> {
-                        if (!proxiesRemoved) {
-                            val pt = AppConfig.ProxyType.valueOf(appConfig.getProxyType())
-                            val pp = AppConfig.ProxyProvider.valueOf(appConfig.getProxyProvider())
-                            appConfig.removeProxy(pt, pp)
-                            proxiesRemoved = true
-                        }
+                        appConfig.removeProxy(AppConfig.ProxyType.SOCKS5, AppConfig.ProxyProvider.CUSTOM)
                     }
                     CheckType.ANTI_CENSORSHIP -> {
                         // Set anti-censorship to the lockdown-compatible "hybrid" state:
@@ -1412,6 +1438,10 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
                 b.settingsActivityLanTrafficRl.alpha = ALPHA_DISABLED
                 b.settingsActivityLanTrafficSwitch.isEnabled = false
                 b.settingsActivityLanTrafficRl.isEnabled = false
+
+                b.settingsActivityCarrierIpsRl.alpha = ALPHA_DISABLED
+                b.settingsActivityCarrierIpsSwitch.isEnabled = false
+                b.settingsActivityCarrierIpsRl.isEnabled = false
             }
             isProxyLockdown -> {
                 b.settingsActivityExcludeProxyAppsRl.alpha = ALPHA_DISABLED
@@ -1425,6 +1455,10 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
                 b.settingsActivityLanTrafficRl.alpha = ALPHA_ENABLED
                 b.settingsActivityLanTrafficSwitch.isEnabled = true
                 b.settingsActivityLanTrafficRl.isEnabled = true
+
+                b.settingsActivityCarrierIpsRl.alpha = ALPHA_ENABLED
+                b.settingsActivityCarrierIpsSwitch.isEnabled = true
+                b.settingsActivityCarrierIpsRl.isEnabled = true
             }
             else -> {
                 b.settingsActivityExcludeProxyAppsRl.alpha = ALPHA_ENABLED
@@ -1438,12 +1472,16 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
                 b.settingsActivityLanTrafficRl.alpha = ALPHA_ENABLED
                 b.settingsActivityLanTrafficSwitch.isEnabled = true
                 b.settingsActivityLanTrafficRl.isEnabled = true
+
+                b.settingsActivityCarrierIpsRl.alpha = ALPHA_ENABLED
+                b.settingsActivityCarrierIpsSwitch.isEnabled = true
+                b.settingsActivityCarrierIpsRl.isEnabled = true
             }
         }
     }
 
     private fun logEvent(msg: String, details: String) {
-        eventLogger.log(EventType.TUN_ESTABLISHED, Severity.LOW, msg, EventSource.UI, false, details)
+        eventLogger.log(EventType.UI_SETTING_CHANGED, Severity.LOW, msg, EventSource.UI, true, details)
     }
 
     private fun io(f: suspend () -> Unit) {
@@ -1458,7 +1496,7 @@ class TunnelSettingsActivity : BaseActivity(R.layout.activity_tunnel_settings) {
         }
     }
 
-    private fun enableAfterDelay(ms: Long, vararg views: View) {
+    private fun enableAfterDelay(ms: Long, vararg views: WgControlState) {
         for (v in views) v.isEnabled = false
 
         Utilities.delay(ms, lifecycleScope) { for (v in views) v.isEnabled = true }

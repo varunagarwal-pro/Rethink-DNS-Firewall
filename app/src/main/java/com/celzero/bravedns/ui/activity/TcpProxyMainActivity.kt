@@ -1,7 +1,5 @@
 package com.celzero.bravedns.ui.activity
 
-import com.celzero.bravedns.util.Logger
-import com.celzero.bravedns.util.Logger.LOG_TAG_UI
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
@@ -9,14 +7,17 @@ import android.view.View
 import android.widget.Toast
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import by.kirich1409.viewbindingdelegate.viewBinding
+import androidx.activity.compose.setContent
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.utilities.*
 import com.celzero.bravedns.R
 import com.celzero.bravedns.data.AppConfig
-import com.celzero.bravedns.databinding.ActivityTcpProxyBinding
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.ProxyManager
 import com.celzero.bravedns.service.TcpProxyHelper
 import com.celzero.bravedns.ui.BaseActivity
+import com.celzero.bravedns.util.Logger
+import com.celzero.bravedns.util.Logger.LOG_TAG_UI
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.isAtleastQ
@@ -28,8 +29,8 @@ import kotlinx.coroutines.withContext
 import org.koin.android.ext.android.inject
 import org.koin.androidx.viewmodel.ext.android.viewModel
 
-class TcpProxyMainActivity : BaseActivity(R.layout.activity_tcp_proxy) {
-    private val b by viewBinding(ActivityTcpProxyBinding::bind)
+class TcpProxyMainActivity : BaseActivity() {
+    private val b by lazy { TcpUiState(this) }
     private val persistentState by inject<PersistentState>()
     private val appConfig by inject<AppConfig>()
 
@@ -38,6 +39,7 @@ class TcpProxyMainActivity : BaseActivity(R.layout.activity_tcp_proxy) {
     override fun onCreate(savedInstanceState: Bundle?) {
         theme.applyStyle(Themes.getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
         super.onCreate(savedInstanceState)
+
 
         handleFrostEffectIfNeeded(persistentState.theme)
 
@@ -48,7 +50,11 @@ class TcpProxyMainActivity : BaseActivity(R.layout.activity_tcp_proxy) {
         }
         init()
         setupClickListeners()
+        setContent { RethinkTheme { TcpScreen(b) } }
     }
+
+    override fun onSaveInstanceState(outState: Bundle) { saveUtilityControls(outState, b.savedControls); super.onSaveInstanceState(outState) }
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) { super.onRestoreInstanceState(savedInstanceState); restoreUtilityControls(savedInstanceState, b.savedControls) }
 
     private fun Context.isDarkThemeOn(): Boolean {
         return resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
@@ -96,6 +102,8 @@ class TcpProxyMainActivity : BaseActivity(R.layout.activity_tcp_proxy) {
         b.tcpProxySwitch.setOnCheckedChangeListener { _, checked ->
             io {
                 val isActive = true
+                ProxyManager.ensureLoaded()
+                val apps = ProxyManager.isAnyAppSelected(ProxyManager.ID_TCP_BASE)
                 uiCtx {
                     if (checked && isActive) {
                         b.tcpProxySwitch.isChecked = false
@@ -106,8 +114,6 @@ class TcpProxyMainActivity : BaseActivity(R.layout.activity_tcp_proxy) {
                         )
                         return@uiCtx
                     }
-
-                    val apps = ProxyManager.isAnyAppSelected(ProxyManager.ID_TCP_BASE)
 
                     if (!apps) {
                         Utilities.showToastUiCentered(

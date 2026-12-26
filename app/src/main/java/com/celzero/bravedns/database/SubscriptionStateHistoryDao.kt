@@ -65,4 +65,10 @@ interface SubscriptionStateHistoryDao {
     @Query("DELETE FROM SubscriptionStateHistory")
     suspend fun deleteAll()
 
+    @Query("DELETE FROM SubscriptionStateHistory WHERE subscriptionId = :subscriptionId")
+    suspend fun deleteHistoryBySubscriptionId(subscriptionId: Int): Int
+
+    @Query("DELETE FROM SubscriptionStateHistory WHERE subscriptionId NOT IN (SELECT id FROM SubscriptionStatus)")
+    suspend fun deleteOrphans(): Int
+
 }

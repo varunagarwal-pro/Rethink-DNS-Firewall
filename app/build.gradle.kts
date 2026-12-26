@@ -1,17 +1,17 @@
 import com.android.build.api.variant.FilterConfiguration
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.gradle.api.provider.Property
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
-import java.util.Properties
 import java.io.FileInputStream
+import java.util.Properties
 import java.lang.reflect.Method
 
 plugins {
-    id("com.android.application")
-    id("com.google.devtools.ksp")
+    alias(libs.plugins.androidApplication)
+    alias(libs.plugins.ksp)
     // rethink-tv fork: Compose Compiler plugin for the `tv` flavor's
     // Compose-for-TV UI. Safe to apply project-wide — phone variants
     // contain no @Composable and the plugin then no-ops.
-    id("org.jetbrains.kotlin.plugin.compose")
+    alias(libs.plugins.kotlinCompose)
     // To generate a BOM in CycloneDX format:
     // ./gradlew cyclonedxBom
     // id("org.cyclonedx.bom") version "3.2.4"
@@ -26,11 +26,20 @@ val fdroidBuild = taskNames.contains("fdroid")
 // for alpha builds generate universal apk only
 val alphaBuild = taskNames.contains("alpha")
 
+if (playBuild && (fdroidBuild || alphaBuild)) {
+    throw GradleException(
+        "Cannot mix Play tasks with F-Droid or Alpha tasks in a single Gradle invocation " +
+            "(Firebase plugins are configured per invocation). " +
+            "Run them as separate Gradle commands."
+    )
+}
+
 // check for fdroidserver value is set in system env
 val fdroidBuildServer: String? = System.getenv("fdroidserver")
 val isFdroidBuildServer = !fdroidBuildServer.isNullOrEmpty() && fdroidBuildServer != "null"
 val deGoogled = !playBuild || fdroidBuild || isFdroidBuildServer || alphaBuild
-val shouldSplit = !alphaBuild
+val bundleBuild = taskNames.contains("bundle")
+val shouldSplit = !alphaBuild && !bundleBuild
 
 // Pass -PwebsiteDegoogled=true when building the fdroid flavor with our own keys.
 // Official F-Droid builds omit this flag and will be labeled as "fdroid".
@@ -45,53 +54,15 @@ val isWebsiteDegoogled = isIzzyBuild ||
 fun findMethodByName(receiver: Any, name: String): Method? =
     receiver.javaClass.methods.firstOrNull { it.name == name }
 
-// Add google-services.json only for play/website builds.
-// local dev: copy from the sibling ../firebase/{debug,release} directory (gitignored, outside repo).
-// CI: the secret is written to app/src/google-services.json by GitHub Actions, so no local copy is needed.
-if (!deGoogled) {
-    val isRelease =
-        gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }
-    val buildTypeName = if (isRelease) "release" else "debug"
-    val sourceFile = file("${rootDir.parent}/firebase/$buildTypeName/google-services.json")
-    val targetFile = file("$projectDir/google-services.json")
-
-    when {
-        sourceFile.exists() -> {
-            sourceFile.copyTo(targetFile, overwrite = true)
-            logger.lifecycle("google-services.json: copied from $sourceFile")
-        }
-
-        targetFile.exists() -> logger.lifecycle("google-services.json: using existing $targetFile")
-        else -> {
-            val srcDir = file("src")
-            val hasSrcSetFile = srcDir.listFiles()?.any {
-                it.isDirectory && File(it, "google-services.json").exists()
-            } == true
-            if (hasSrcSetFile || file("src/google-services.json").exists()) {
-                logger.lifecycle("google-services.json: no local copy; deferring to google-services plugin (variant source-set resolution, e.g. CI)")
-            } else {
-                throw GradleException(
-                    "google-services.json not found for '$buildTypeName' build.\n" +
-                            "  Local dev : place it at $sourceFile\n" +
-                            "             (or directly at $targetFile)\n" +
-                            "  CI        : ensure the secret is written to app/src/google-services.json"
-                )
-            }
-        }
-    }
-} else {
-    logger.info("skipping google-services.json for non-play build")
-}
-
 logger.info("app-task names: '$taskNames'")
 logger.info("gradle deGoogled? $deGoogled (playBuild: $playBuild, fdroidBuild: $fdroidBuild, fdroidBuildServer: $isFdroidBuildServer)")
-logger.info("gradle alphaBuild? $alphaBuild, should split? $shouldSplit")
+logger.info("gradle alphaBuild? $alphaBuild, bundleBuild? $bundleBuild, should split? $shouldSplit")
 
 // don't apply firebase plugins for fdroid CLI builds
 if (!deGoogled) {
     apply(plugin = "com.google.gms.google-services")
     apply(plugin = "com.google.firebase.crashlytics")
-    logger.info("app firebase plugins applied")
+    logger.warn("app firebase plugins applied")
 } else {
     logger.info("app firebase plugins SKIPPED (non-play build)")
 }
@@ -114,24 +85,24 @@ val gitVersion = providers.exec {
 }.standardOutput.asText.get().trim()
 
 fun getVersionCode(): Int {
-    var code = 0
-    try {
-        val envCode = System.getenv("VERSION_CODE")
-        if (!envCode.isNullOrEmpty()) {
-            code = envCode.toInt()
-            logger.info("env version code: $code")
-        }
-    } catch (ex: NumberFormatException) {
-        logger.info("missing env version code: ${ex.message}")
+    val envVersionCode = System.getenv("VERSION_CODE")
+    if (envVersionCode == null) {
+        logger.info("missing env version code")
     }
-    if (code == 0) {
-        code = project.properties["VERSION_CODE"]?.toString()?.toIntOrNull() ?: 0
-        logger.info("project properties version code: $code")
-    }
-    return code
+    val versionCodeValue = envVersionCode
+        ?: project.providers.gradleProperty("VERSION_CODE").orNull
+        ?: throw GradleException(
+            "VERSION_CODE is missing. Set it in the environment or as a Gradle property; it must be a positive integer."
+        )
+
+    return versionCodeValue.toIntOrNull()?.takeIf { it > 0 }
+        ?: throw GradleException(
+            "Invalid VERSION_CODE '$versionCodeValue': expected a positive integer greater than zero."
+        )
 }
 
 val appVersionCode = getVersionCode()
+logger.info("version code: $appVersionCode")
 
 try {
     if (keystorePropertiesFile.exists()) {
@@ -157,17 +128,23 @@ val hasTvReleaseSigningConfig =
         .all { value -> !value.isNullOrEmpty() }
 
 android {
-    compileSdk = 37
+    compileSdk = libs.versions.android.compileSdk.get().toInt()
     // https://developer.android.com/studio/build/configure-app-module
     namespace = "com.celzero.bravedns"
 
     defaultConfig {
         applicationId = "com.celzero.bravedns"
-        minSdk = 23
-        targetSdk = 37
+        minSdk = libs.versions.android.minSdk.get().toInt()
+        targetSdk = libs.versions.android.targetSdk.get().toInt()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Defaults to false; the fdroid flavor overrides it via -PwebsiteDegoogled=true.
         buildConfigField("boolean", "IS_WEBSITE_DEGOOGLD_BUILD", "false")
+    }
+
+    // do not include sdk dependency information in apks and bundle
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     signingConfigs {
@@ -177,6 +154,9 @@ android {
             storeFile =
                 keystoreProperties.getProperty("storeFile")?.let { file(it) } ?: file("/dev/null")
             storePassword = keystoreProperties.getProperty("storePassword", "")
+            enableV1Signing = true // required for minSdk 23 (Android 6.0) on full
+            enableV2Signing = true // Android 7.0–8.1
+            enableV3Signing = true // Android 9.0+ (supports v3 verification & key rotation)
         }
         // archive.is/wlwD8
         create("alpha") {
@@ -200,10 +180,13 @@ android {
     splits {
         abi {
             if (!shouldSplit) {
-                logger.info("universal apk only (splits disabled)")
+                logger.warn(
+                    if (bundleBuild) "app bundle build (APK ABI splits disabled)"
+                    else "universal apk only (splits disabled)"
+                )
                 isEnable = false
             } else {
-                logger.info("split apks and universal apk (splits enabled)")
+                logger.warn("split apks and universal apk (splits enabled)")
                 isEnable = true
                 reset()
                 // comma-separated list of ABIs to generate apks for
@@ -214,8 +197,15 @@ android {
         }
     }
 
+    bundle {
+        language {
+            // Keep all locales in the base APK for in-app language switching
+            enableSplit = false
+        }
+    }
+
     buildTypes {
-        getByName("release") {
+        release {
             // AGP 9.3 DSL: enables both code and resource optimization and
             // includes the default Android keep rules (equivalent to
             // proguard-android-optimize.txt, which the webview removal in #352
@@ -246,32 +236,34 @@ android {
                     }
                 }
             }
+            // build unsigned when signing keys are unavailable
             signingConfig = if (isWebsiteDegoogled) {
-                logger.info("IzzyOnDroid build: using izzyondroid signing config")
                 signingConfigs.getByName("izzyondroid")
+                    .takeIf { !System.getenv("IZZYONDROID_KS_FILE").isNullOrEmpty() }
             } else {
-                logger.info("Normal build: using config signing config")
                 signingConfigs.getByName("config")
+                    .takeIf { keystorePropertiesFile.exists() && !keystoreProperties.getProperty("storeFile").isNullOrEmpty() }
             }
             // IzzyOnDroid builds ship as com.celzero.bravedns.izzy
             if (isIzzyBuild) {
                 applicationIdSuffix = ".izzy"
             }
         }
-        create("leakCanary") {
+        register("leakCanary") {
             matchingFallbacks += listOf("debug")
             initWith(getByName("debug"))
         }
-        create("alpha") {
+        register("alpha") {
             // archive.is/y8uCB
             applicationIdSuffix = ".alpha"
             optimization {
                 enable = true // Enables code and resource optimizations (AGP 9.3 DSL).
             }
             signingConfig = signingConfigs.getByName("alpha")
+                .takeIf { !System.getenv("ALPHA_KS_FILE").isNullOrEmpty() }
             resValue("string", "app_name", "Rethink(α)")
         }
-        create("releaseDebug") {
+        register("releaseDebug") {
             initWith(getByName("release"))
             // set explicitly; initWith may not copy the optimization block
             optimization {
@@ -307,9 +299,9 @@ android {
     }
 
     buildFeatures {
-        viewBinding = true
         buildConfig = true
         compose = true
+        viewBinding = true
         resValues = true
     }
 
@@ -317,6 +309,12 @@ android {
         isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
     }
 
     packaging {
@@ -344,15 +342,15 @@ android {
             // getPackageInfo().versionCode not returning the correct value (in prod builds) when
             // value is set in AndroidManifest.xml so setting it here
             // for build type alpha, versionCode is set in env overriding gradle.properties
-            versionCode = getVersionCode()
+            versionCode = appVersionCode
             versionName = gitVersion
             buildConfigField("int", "BASE_VERSION_CODE", appVersionCode.toString())
             vectorDrawables.useSupportLibrary = true
         }
         create("tv") {
             dimension = "releaseType"
-            applicationIdSuffix = ".tv"
-            versionCode = getVersionCode()
+            minSdk = 24
+            versionCode = appVersionCode
             versionName = gitVersion
             buildConfigField("int", "BASE_VERSION_CODE", appVersionCode.toString())
             vectorDrawables.useSupportLibrary = true
@@ -361,6 +359,8 @@ android {
     sourceSets {
         getByName("main").res.directories.add("src/full/res")
         getByName("full").res.directories.clear()
+        maybeCreate("testPlayTv").kotlin.directories.add("src/testTvBilling/java")
+        maybeCreate("testWebsiteTv").kotlin.directories.add("src/testTvBilling/java")
     }
     lint {
         abortOnError = true
@@ -374,37 +374,89 @@ android {
     }
 
     if (hasTvReleaseSigningConfig) {
-        val tvRelease = signingConfigs.create("tvRelease") {
+        signingConfigs.create("tvRelease") {
             keyAlias = tvKsAlias
             keyPassword = tvKsPassphrase
             storeFile = file(requireNotNull(tvKsFile))
             storePassword = tvKsStorePassphrase
         }
-        buildTypes.getByName("release").signingConfig = tvRelease
-        println("rethink-tv: TV_RELEASE_KS_* env vars detected; 'release' build type will be signed with signingConfigs.tvRelease")
+        logger.warn("rethink-tv: TV_RELEASE_KS_* env vars detected; TV release variants will be signed with signingConfigs.tvRelease")
     } else {
-        println("rethink-tv: TV_RELEASE_KS_* env vars NOT set; using the configured release signing config")
+        logger.warn("rethink-tv: TV_RELEASE_KS_* env vars NOT set; using the configured release signing config")
     }
 }
 
 kotlin {
     compilerOptions {
-        languageVersion.set(KotlinVersion.KOTLIN_2_3)
-        jvmTarget.set(JvmTarget.JVM_17)
-        freeCompilerArgs.addAll("-Xwarning-level=SENSELESS_COMPARISON:disabled")
+        languageVersion.set(
+            KotlinVersion.fromVersion(libs.versions.kotlin.get().substringBeforeLast("."))
+        )
+        freeCompilerArgs.addAll(
+            "-Xwarning-level=SENSELESS_COMPARISON:disabled",
+            // centralized M3 opt-in for the TV Compose UI
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
+        )
     }
 }
 
+// Robolectric-heavy tests (ConnectionMonitorTest, FirewallManagerTest, fuzz tests) exhaust
+// the default 512MB test-worker heap with OutOfMemoryError; org.gradle.jvmargs does not
+// apply to test workers, so raise the per-test-JVM heap explicitly.
+tasks.withType<Test>().configureEach {
+    maxHeapSize = "3g"
+    jvmArgs("-XX:MaxMetaspaceSize=1g")
+}
+
 androidComponents {
+    val tvReleaseSigningConfig =
+        if (hasTvReleaseSigningConfig) android.signingConfigs.findByName("tvRelease") else null
     onVariants(selector().all()) { variant ->
+        if (!deGoogled) {
+            val isRelease = variant.buildType == "release"
+            val sourceFile = file(
+                "${rootDir.parent}/firebase/${if (isRelease) "release" else "debug"}/google-services.json"
+            )
+            val processTaskName =
+                "process${variant.name.replaceFirstChar { it.uppercaseChar() }}GoogleServices"
+            tasks.named(processTaskName).configure {
+                @Suppress("UNCHECKED_CAST")
+                val jsonFiles = findMethodByName(this, "getGoogleServicesJsonFiles")
+                    ?.invoke(this) as? Property<Collection<File>>
+                    ?: throw GradleException("$processTaskName has no getGoogleServicesJsonFiles()")
+                val candidates = listOf(sourceFile) + jsonFiles.get()
+                jsonFiles.set(candidates)
+                inputs.property("isReleaseGoogleServices", isRelease)
+                doFirst {
+                    val selected = candidates.firstOrNull { it.isFile }
+                    if (isRelease && selected != null &&
+                        selected.readText().contains("\"rethink-dns-firewall-test\"")
+                    ) {
+                        throw GradleException(
+                            "Refusing to build Play release with debug google-services.json at $selected. " +
+                                "Place production google-services.json at $sourceFile."
+                        )
+                    }
+                }
+            }
+        }
+        // Billing-capable TV RPN screens shared by play/website TV (fdroidTv stays unbilled).
+        if (variant.flavorName == "playTv" || variant.flavorName == "websiteTv") {
+            variant.sources.java?.addStaticSourceDirectory("src/tvBilling/java")
+            variant.sources.kotlin?.addStaticSourceDirectory("src/tvBilling/java")
+        }
+        val isTvVariant = variant.productFlavors.any { it.second == "tv" }
+        if (isTvVariant && variant.buildType == "release" && tvReleaseSigningConfig != null) {
+            variant.signingConfig.setConfig(tvReleaseSigningConfig)
+        }
+        val tvVersionOffset = if (isTvVariant) 100_000_000 else 0
         variant.outputs.forEach { output ->
             val abi =
                 output.filters.find { it.filterType == FilterConfiguration.FilterType.ABI }?.identifier
             if (abi != null) {
                 // ABI-specific output: assign the correct per-ABI version code
-                // e.g. for arm64-v8a: 3 * 10000000 + versionCode
+                // e.g. for arm64-v8a: 3 * 10000000 + versionCode (+ 100000000 for TV)
                 val multiplier = abiVersionCodes[abi] ?: 0
-                val v = multiplier * 10000000 + (output.versionCode.get())
+                val v = tvVersionOffset + multiplier * 10000000 + (output.versionCode.get())
                 output.versionCode.set(v)
             } else {
                 // universal APK: preserve existing production behaviour (arm64-v8a multiplier)
@@ -412,14 +464,14 @@ androidComponents {
                 // when splits are disabled (e.g. alpha builds), firstAbi is null; fall back to
                 // the arm64-v8a multiplier (3) so versionCode arithmetic still works
                 val multiplier = abiVersionCodes.getValue("arm64-v8a")
-                val v = multiplier * 10000000 + (output.versionCode.get())
+                val v = tvVersionOffset + multiplier * 10000000 + (output.versionCode.get())
                 output.versionCode.set(v)
             }
         }
     }
 }
 
-val download by configurations.creating {
+val download = configurations.create("download") {
     isTransitive = false
 }
 
@@ -501,10 +553,6 @@ dependencies {
     download(libs.huAutsoftKrate)
     implementation(libs.huAutsoftKrate)
 
-    // viewBinding without reflection
-    "fullImplementation"(libs.githubKirich1409Viewbindingpropertydelegate)
-    "fullImplementation"(libs.githubKirich1409ViewbindingpropertydelegateNoreflection)
-
     // add ":debug" suffix to the dependency to include debug symbols
     download(firestackDependency())
     "websiteImplementation"(firestackDependency())
@@ -563,10 +611,9 @@ dependencies {
 
     // barcode scanner for wireguard
     "fullImplementation"(libs.journeyappsZxingAndroidEmbedded)
-    "fullImplementation"(libs.simplecityappsRecyclerviewFastscroll)
 
     // for confetti animation
-    "fullImplementation"(libs.nlDionsegijnKonfettiXml)
+    "fullImplementation"(libs.nlDionsegijnKonfettiCompose)
 
     "tvImplementation"(libs.jetbrainsKotlinKotlinStdlibJdk8)
     "tvImplementation"(libs.androidxAppcompatAppcompat)
@@ -588,35 +635,39 @@ dependencies {
     "tvImplementation"(libs.githubBumptechGlideOkhttp3Integration) { exclude(group = "glide-parent") }
     "kspTv"(libs.githubBumptechGlideCompilerTv)
     "tvImplementation"(libs.facebookShimmerShimmer)
-    "tvImplementation"(libs.githubKirich1409Viewbindingpropertydelegate)
-    "tvImplementation"(libs.githubKirich1409ViewbindingpropertydelegateNoreflection)
     "tvImplementation"(libs.androidxNavigationNavigationFragmentKtx)
     "tvImplementation"(libs.androidxNavigationNavigationUiKtx)
     "tvImplementation"(libs.androidxBiometricBiometric)
     "tvImplementation"(libs.journeyappsZxingAndroidEmbedded)
-    "tvImplementation"(libs.simplecityappsRecyclerviewFastscroll)
-    "tvImplementation"(libs.nlDionsegijnKonfettiXml)
+    "tvImplementation"(libs.nlDionsegijnKonfettiCompose)
 
     implementation(platform(libs.androidxComposeComposeBom))
     implementation(libs.androidxComposeRuntimeRuntime)
+    implementation(libs.androidxComposeUiUi)
+    implementation(libs.androidxComposeUiUiToolingPreview)
+    implementation(libs.androidxComposeFoundationFoundation)
+    implementation(libs.androidxComposeRuntimeRuntimeLivedata)
+    implementation(libs.androidxComposeMaterial3Material3)
     "tvImplementation"(platform(libs.androidxComposeComposeBomTv))
-    "tvImplementation"(libs.androidxComposeUiUi)
-    "tvImplementation"(libs.androidxComposeUiUiToolingPreview)
-    "tvImplementation"(libs.androidxComposeFoundationFoundation)
-    "tvImplementation"(libs.androidxComposeRuntimeRuntimeLivedata)
-    "tvImplementation"(libs.androidxComposeMaterial3Material3)
     "tvImplementation"(libs.androidxTvTvMaterial)
-    "tvImplementation"(libs.androidxActivityActivityCompose)
-    "tvImplementation"(libs.androidxLifecycleLifecycleRuntimeCompose)
-    "tvImplementation"(libs.androidxLifecycleLifecycleViewmodelCompose)
+    implementation(libs.androidxActivityActivityCompose)
+    implementation(libs.androidxLifecycleLifecycleRuntimeCompose)
+    implementation(libs.androidxLifecycleLifecycleViewmodelCompose)
     "tvImplementation"(libs.insertKoinKoinAndroidxCompose)
     "tvImplementation"(libs.androidxNavigationNavigationCompose)
-    "tvImplementation"(libs.androidxComposeMaterialMaterialIconsExtended)
-    "tvImplementation"(libs.androidxPagingPagingCompose)
+    implementation(libs.androidxComposeMaterialMaterialIconsExtended)
+    implementation(libs.androidxPagingPagingCompose)
 
     constraints {
         implementation(libs.androidxAnnotationAnnotationExperimental)
     }
+
+    implementation(libs.androidxFragmentFragmentCompose)
+    testImplementation(libs.androidxComposeUiTestJunit4)
+    testImplementation(libs.androidxTestEspressoEspressoCore)
+    androidTestImplementation(platform(libs.androidxComposeComposeBom))
+    androidTestImplementation(libs.androidxComposeUiTestJunit4)
+    debugImplementation(libs.androidxComposeUiTestManifest)
 
     // for in-app purchases
     "playImplementation"(libs.androidBillingclientBilling)

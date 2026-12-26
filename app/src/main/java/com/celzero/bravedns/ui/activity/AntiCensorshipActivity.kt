@@ -15,24 +15,26 @@
  */
 package com.celzero.bravedns.ui.activity
 
-import com.celzero.bravedns.util.Logger
-import com.celzero.bravedns.util.Logger.LOG_TAG_FIREWALL
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.View
-import android.widget.CompoundButton
+import com.celzero.bravedns.ui.compose.wireguard.WgControlState
 import android.widget.Toast
 import androidx.core.view.WindowInsetsControllerCompat
-import by.kirich1409.viewbindingdelegate.viewBinding
 import com.celzero.bravedns.R
 import com.celzero.bravedns.database.EventSource
 import com.celzero.bravedns.database.EventType
 import com.celzero.bravedns.database.Severity
-import com.celzero.bravedns.databinding.ActivityAntiCensorshipBinding
+import androidx.activity.compose.setContent
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.settings.AntiCensorshipState
+import com.celzero.bravedns.ui.compose.settings.AntiCensorshipContent
 import com.celzero.bravedns.service.EventLogger
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.ui.BaseActivity
+import com.celzero.bravedns.util.Logger
+import com.celzero.bravedns.util.Logger.LOG_TAG_FIREWALL
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.isAtleastQ
@@ -40,10 +42,9 @@ import com.celzero.bravedns.util.Utilities.isOsVersionAbove412
 import com.celzero.bravedns.util.handleFrostEffectIfNeeded
 import com.celzero.firestack.settings.Settings
 import org.koin.android.ext.android.inject
-import androidx.core.view.isVisible
 
-class AntiCensorshipActivity : BaseActivity(R.layout.activity_anti_censorship) {
-    val b by viewBinding(ActivityAntiCensorshipBinding::bind)
+class AntiCensorshipActivity : BaseActivity() {
+    val b = AntiCensorshipState()
 
     private val persistentState by inject<PersistentState>()
     private val eventLogger by inject<EventLogger>()
@@ -88,6 +89,7 @@ class AntiCensorshipActivity : BaseActivity(R.layout.activity_anti_censorship) {
         theme.applyStyle(Themes.getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
         super.onCreate(savedInstanceState)
 
+
         handleFrostEffectIfNeeded(persistentState.theme)
 
         if (isAtleastQ()) {
@@ -97,6 +99,17 @@ class AntiCensorshipActivity : BaseActivity(R.layout.activity_anti_censorship) {
         }
         initView()
         setupClickListeners()
+        setContent { RethinkTheme { AntiCensorshipContent(b) } }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        b.saveChecks(outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        b.restoreChecks(savedInstanceState)
     }
 
     override fun onResume() {
@@ -190,7 +203,7 @@ class AntiCensorshipActivity : BaseActivity(R.layout.activity_anti_censorship) {
 
     private fun setupClickListeners() {
 
-        b.acRadioNeverSplit.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioNeverSplit.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleAcMode(isSelected, DialStrategies.NEVER_SPLIT)
         }
 
@@ -201,23 +214,23 @@ class AntiCensorshipActivity : BaseActivity(R.layout.activity_anti_censorship) {
             }
         }
 
-        b.acRadioSplitAuto.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioSplitAuto.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleAcMode(isSelected, DialStrategies.SPLIT_AUTO)
         }
 
-        b.acRadioSplitTcp.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioSplitTcp.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleAcMode(isSelected, DialStrategies.SPLIT_TCP)
         }
 
-        b.acRadioSplitTls.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioSplitTls.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleAcMode(isSelected, DialStrategies.SPLIT_TCP_TLS)
         }
 
-        b.acRadioDesync.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioDesync.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleAcMode(isSelected, DialStrategies.DESYNC)
         }
 
-        b.acRadioTcpProxy.setOnCheckedChangeListener { _: CompoundButton, isChecked: Boolean ->
+        b.acRadioTcpProxy.setOnCheckedChangeListener { _: WgControlState, isChecked: Boolean ->
             handleAcMode(isChecked, DialStrategies.TCP_PROXY)
         }
 
@@ -272,15 +285,15 @@ class AntiCensorshipActivity : BaseActivity(R.layout.activity_anti_censorship) {
             }
         }
 
-        b.acRadioRetryWithSplit.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioRetryWithSplit.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleRetryMode(isSelected, RetryStrategies.RETRY_WITH_SPLIT.mode)
         }
 
-        b.acRadioNeverRetry.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioNeverRetry.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleRetryMode(isSelected, RetryStrategies.RETRY_NEVER.mode)
         }
 
-        b.acRadioRetryAfterSplit.setOnCheckedChangeListener { _: CompoundButton, isSelected: Boolean ->
+        b.acRadioRetryAfterSplit.setOnCheckedChangeListener { _: WgControlState, isSelected: Boolean ->
             handleRetryMode(isSelected, RetryStrategies.RETRY_AFTER_SPLIT.mode)
         }
 
@@ -449,6 +462,6 @@ class AntiCensorshipActivity : BaseActivity(R.layout.activity_anti_censorship) {
     }
 
     private fun logEvent(details: String) {
-        eventLogger.log(EventType.UI_TOGGLE, Severity.LOW, "Anti-censorship UI", EventSource.UI, false, details)
+        eventLogger.log(EventType.UI_TOGGLE, Severity.LOW, "Anti-censorship UI", EventSource.UI, true, details)
     }
 }

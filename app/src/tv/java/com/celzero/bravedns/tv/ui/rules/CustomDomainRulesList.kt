@@ -10,6 +10,7 @@
 package com.celzero.bravedns.tv.ui.rules
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,35 +23,38 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
+import com.celzero.bravedns.R
 import com.celzero.bravedns.tv.ui.common.Surface
+import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import com.celzero.bravedns.database.CustomDomain
 import com.celzero.bravedns.database.CustomDomainDAO
 import com.celzero.bravedns.service.DomainRulesManager
 import com.celzero.bravedns.util.Constants
+import com.celzero.bravedns.tv.ui.theme.TvColors
+import com.celzero.bravedns.tv.ui.theme.TvShapes
+import com.celzero.bravedns.tv.ui.theme.TvSpacing
+import com.celzero.bravedns.tv.ui.theme.TvSurfaceStyles
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 
-private data class DomainRuleRow(
+internal data class DomainRuleRow(
     val domain: String,
     val uid: Int,
     val ips: String,
@@ -66,38 +70,63 @@ private data class DomainRuleRow(
 }
 
 @Composable
-fun CustomDomainRulesList() {
+internal fun CustomDomainRulesList(
+    uid: Int,
+    query: String,
+    appName: String?,
+    onDeleteRequest: (DomainRuleRow) -> Unit,
+) {
     val dao = koinInject<CustomDomainDAO>()
     val scope = rememberCoroutineScope()
-    var reloadKey by remember { mutableStateOf(0) }
 
-    val rows by produceState(initialValue = emptyList<DomainRuleRow>(), reloadKey) {
-        value = withContext(Dispatchers.IO) {
-            dao.getDomainsByUID(Constants.UID_EVERYBODY)
-                .map { it.toRow() }
-        }
+    val rows by produceState(initialValue = emptyList<DomainRuleRow>(), uid, dao) {
+        dao.observeDomainsByUID(uid)
+            .map { list -> list.map { it.toRow() } }
+            .flowOn(Dispatchers.IO)
+            .collect { value = it }
     }
 
-    if (rows.isEmpty()) {
-        EmptyRulesState("No universal custom domain rules yet.")
+    val filtered = remember(rows, query) {
+        if (query.isBlank()) rows
+        else rows.filter { it.domain.contains(query.trim(), ignoreCase = true) }
+    }
+
+    val scopeLabel = if (uid == Constants.UID_EVERYBODY) {
+        stringResource(R.string.firewall_act_universal_tab)
+    } else {
+        appName ?: stringResource(R.string.tv_rules_unknown_app)
+    }
+
+    if (filtered.isEmpty()) {
+        EmptyRulesState(
+            when {
+                rows.isEmpty() -> if (uid == Constants.UID_EVERYBODY) {
+                    stringResource(R.string.cd_no_rules_text)
+                } else {
+                    stringResource(R.string.tv_rules_domain_empty_scope_fmt, scopeLabel)
+                }
+                else -> stringResource(R.string.tv_rules_domain_empty_search_fmt, query)
+            },
+        )
         return
     }
 
     LazyColumn(
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(TvSpacing.RowGap),
         modifier = Modifier
             .fillMaxSize()
             .padding(bottom = 24.dp),
     ) {
-        items(rows, key = { it.key }) { row ->
+        items(filtered, key = { it.key }) { row ->
             DomainRuleCard(
                 row = row,
+                next = nextDomainStatus(row.status),
                 onSelect = {
                     scope.launch(Dispatchers.IO) {
                         applyDomainStatus(row, nextDomainStatus(row.status))
-                        withContext(Dispatchers.Main) { reloadKey++ }
                     }
                 },
+                onDelete = { onDeleteRequest(row) },
             )
         }
     }
@@ -105,20 +134,19 @@ fun CustomDomainRulesList() {
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun DomainRuleCard(row: DomainRuleRow, onSelect: () -> Unit) {
-    val next = nextDomainStatus(row.status)
-
-    Surface(
-        onClick = onSelect,
-        shape = ClickableSurfaceDefaults.shape(shape = RoundedCornerShape(10.dp)),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            focusedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-            focusedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            pressedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-            pressedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+internal fun DomainRuleCard(
+    row: DomainRuleRow,
+    next: DomainRulesManager.Status,
+    onSelect: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    androidx.tv.material3.Surface(
+        shape = TvShapes.Medium,
+        colors = SurfaceDefaults.colors(
+            containerColor = TvColors.SurfaceContainer,
+            contentColor = MaterialTheme.colorScheme.onSurface,
         ),
+        border = TvSurfaceStyles.cardBorder(TvShapes.Medium),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -128,26 +156,64 @@ private fun DomainRuleCard(row: DomainRuleRow, onSelect: () -> Unit) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = row.domain,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(6.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(TvSpacing.RowGap),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     DomainStatusPill(row.status)
                     RuleTag(label = domainTypeLabel(row))
                 }
             }
-            Spacer(Modifier.width(12.dp))
-            Text(
-                text = "Next: ${statusLabel(next)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Spacer(Modifier.width(TvSpacing.GroupGap))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(TvSpacing.RowGap),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    onClick = onSelect,
+                    shape = TvSurfaceStyles.interactiveShape(shape = TvShapes.Small),
+                    colors = TvSurfaceStyles.rowColors(
+                        container = TvColors.SurfaceContainerHigh,
+                        content = TvColors.OnSurface,
+                    ),
+                    border = TvSurfaceStyles.interactiveBorder(shape = TvShapes.Small),
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.tv_rules_set_status_fmt,
+                            stringResource(statusLabelRes(next)),
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+                DeleteRuleButton(onDelete = onDelete)
+            }
         }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+internal fun DeleteRuleButton(onDelete: () -> Unit) {
+    Surface(
+        onClick = onDelete,
+        shape = TvSurfaceStyles.interactiveShape(shape = TvShapes.Small),
+        colors = TvSurfaceStyles.destructiveButtonColors(),
+        border = TvSurfaceStyles.primaryButtonBorder(shape = TvShapes.Small),
+    ) {
+        Text(
+            text = stringResource(R.string.lbl_delete),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+        )
     }
 }
 
@@ -169,19 +235,32 @@ internal fun EmptyRulesState(text: String) {
 
 @Composable
 private fun DomainStatusPill(status: DomainRulesManager.Status) {
-    val (label, color) = when (status) {
-        DomainRulesManager.Status.NONE -> "None" to Color(0xFF607D8B)
-        DomainRulesManager.Status.BLOCK -> "Block" to Color(0xFFC62828)
-        DomainRulesManager.Status.TRUST -> "Trust" to Color(0xFF2E7D32)
+    val (label, container, content) = when (status) {
+        DomainRulesManager.Status.NONE -> Triple(
+            stringResource(R.string.settings_notification_desc3),
+            TvColors.SurfaceContainerHighest,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        DomainRulesManager.Status.BLOCK -> Triple(
+            stringResource(R.string.block),
+            TvColors.ErrorContainer,
+            TvColors.OnErrorContainer,
+        )
+        DomainRulesManager.Status.TRUST -> Triple(
+            stringResource(R.string.ci_trust_rule),
+            TvColors.SuccessContainer,
+            TvColors.OnSuccessContainer,
+        )
     }
     Box(
         modifier = Modifier
-            .background(color, RoundedCornerShape(50))
+            .background(container, TvShapes.ExtraSmall)
+            .border(1.dp, content.copy(alpha = 0.24f), TvShapes.ExtraSmall)
             .padding(horizontal = 10.dp, vertical = 3.dp),
     ) {
         Text(
             text = label,
-            color = Color.White,
+            color = content,
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
         )
     }
@@ -191,18 +270,20 @@ private fun DomainStatusPill(status: DomainRulesManager.Status) {
 internal fun RuleTag(label: String) {
     Box(
         modifier = Modifier
-            .background(MaterialTheme.colorScheme.tertiary, RoundedCornerShape(50))
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .background(TvColors.SurfaceContainerHighest, TvShapes.ExtraSmall)
+            .border(1.dp, TvColors.BorderVariant, TvShapes.ExtraSmall)
+            .padding(horizontal = 9.dp, vertical = 3.dp),
     ) {
         Text(
             text = label,
-            color = MaterialTheme.colorScheme.onTertiary,
+            color = TvColors.OnSurfaceVariant,
             style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
         )
     }
 }
 
-private fun CustomDomain.toRow() = DomainRuleRow(
+internal fun CustomDomain.toRow() = DomainRuleRow(
     domain = domain,
     uid = uid,
     ips = ips,
@@ -215,7 +296,7 @@ private fun CustomDomain.toRow() = DomainRuleRow(
     version = version,
 )
 
-private fun DomainRuleRow.toEntity(): CustomDomain = CustomDomain(
+internal fun DomainRuleRow.toEntity(): CustomDomain = CustomDomain(
     domain,
     uid,
     ips,
@@ -228,7 +309,7 @@ private fun DomainRuleRow.toEntity(): CustomDomain = CustomDomain(
     version,
 )
 
-private suspend fun applyDomainStatus(row: DomainRuleRow, next: DomainRulesManager.Status) {
+internal suspend fun applyDomainStatus(row: DomainRuleRow, next: DomainRulesManager.Status) {
     val customDomain = row.toEntity()
     when (next) {
         DomainRulesManager.Status.NONE -> DomainRulesManager.noRule(customDomain)
@@ -237,22 +318,30 @@ private suspend fun applyDomainStatus(row: DomainRuleRow, next: DomainRulesManag
     }
 }
 
-private fun nextDomainStatus(status: DomainRulesManager.Status): DomainRulesManager.Status = when (status) {
+internal fun nextDomainStatus(status: DomainRulesManager.Status): DomainRulesManager.Status = when (status) {
     DomainRulesManager.Status.NONE -> DomainRulesManager.Status.BLOCK
     DomainRulesManager.Status.BLOCK -> DomainRulesManager.Status.TRUST
     DomainRulesManager.Status.TRUST -> DomainRulesManager.Status.NONE
 }
 
-private fun statusLabel(status: DomainRulesManager.Status): String = when (status) {
-    DomainRulesManager.Status.NONE -> "None"
-    DomainRulesManager.Status.BLOCK -> "Block"
-    DomainRulesManager.Status.TRUST -> "Trust"
+@androidx.annotation.StringRes
+private fun statusLabelRes(status: DomainRulesManager.Status): Int = when (status) {
+    DomainRulesManager.Status.NONE -> R.string.settings_notification_desc3
+    DomainRulesManager.Status.BLOCK -> R.string.block
+    DomainRulesManager.Status.TRUST -> R.string.ci_trust_rule
 }
 
+@Composable
 private fun domainTypeLabel(row: DomainRuleRow): String = when (row.type) {
-    DomainRulesManager.DomainType.DOMAIN -> "Domain"
+    DomainRulesManager.DomainType.DOMAIN -> stringResource(R.string.lbl_domain)
     DomainRulesManager.DomainType.WILDCARD -> {
         val value = row.domain.removePrefix("*.").removePrefix(".")
-        if (value.isNotBlank() && !value.contains('.')) "TLD" else "Wildcard"
+        stringResource(
+            if (value.isNotBlank() && !value.contains('.')) {
+                R.string.tv_rules_type_tld
+            } else {
+                R.string.lbl_wildcard
+            },
+        )
     }
 }

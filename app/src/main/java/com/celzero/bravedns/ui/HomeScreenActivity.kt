@@ -15,15 +15,12 @@
  */
 package com.celzero.bravedns.ui
 
-import com.celzero.bravedns.util.Logger
-import com.celzero.bravedns.util.Logger.LOG_TAG_APP_UPDATE
-import com.celzero.bravedns.util.Logger.LOG_TAG_BACKUP_RESTORE
-import com.celzero.bravedns.util.Logger.LOG_TAG_DOWNLOAD
-import com.celzero.bravedns.util.Logger.LOG_TAG_UI
+import android.app.Activity
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.content.res.Configuration.UI_MODE_NIGHT_YES
@@ -32,15 +29,16 @@ import android.os.Bundle
 import android.view.View
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.core.net.toUri
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavOptions
 import androidx.navigation.fragment.NavHostFragment
+import androidx.preference.PreferenceManager
 import androidx.work.BackoffPolicy
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
@@ -53,15 +51,17 @@ import com.celzero.bravedns.NonStoreAppUpdater
 import com.celzero.bravedns.R
 import com.celzero.bravedns.backup.BackupHelper
 import com.celzero.bravedns.backup.BackupHelper.Companion.BACKUP_FILE_EXTN
+import com.celzero.bravedns.backup.BackupHelper.Companion.BACKUP_FILE_EXTN_ALPHA
 import com.celzero.bravedns.backup.BackupHelper.Companion.INTENT_RESTART_APP
 import com.celzero.bravedns.backup.BackupHelper.Companion.INTENT_SCHEME
 import com.celzero.bravedns.backup.RestoreAgent
-import com.celzero.bravedns.database.AppDatabase
-import com.celzero.bravedns.rpnproxy.RpnProxyManager
 import com.celzero.bravedns.data.AppConfig
+import com.celzero.bravedns.database.AppDatabase
 import com.celzero.bravedns.database.RefreshDatabase
 import com.celzero.bravedns.database.SmartDnsEndpoint
 import com.celzero.bravedns.database.SmartDnsEndpointRepository
+import com.celzero.bravedns.iab.InAppBillingHandler
+import com.celzero.bravedns.rpnproxy.RpnProxyManager
 import com.celzero.bravedns.service.AppUpdater
 import com.celzero.bravedns.service.BraveVPNService
 import com.celzero.bravedns.service.FirewallManager
@@ -80,6 +80,11 @@ import com.celzero.bravedns.util.Constants.Companion.PKG_NAME_PLAY_STORE
 import com.celzero.bravedns.util.FirebaseErrorReporting
 import com.celzero.bravedns.util.FirebaseErrorReporting.TOKEN_LENGTH
 import com.celzero.bravedns.util.FirebaseErrorReporting.TOKEN_REGENERATION_PERIOD_DAYS
+import com.celzero.bravedns.util.Logger
+import com.celzero.bravedns.util.Logger.LOG_TAG_APP_UPDATE
+import com.celzero.bravedns.util.Logger.LOG_TAG_BACKUP_RESTORE
+import com.celzero.bravedns.util.Logger.LOG_TAG_DOWNLOAD
+import com.celzero.bravedns.util.Logger.LOG_TAG_UI
 import com.celzero.bravedns.util.NewSettingsManager
 import com.celzero.bravedns.util.RemoteFileTagUtil
 import com.celzero.bravedns.util.Themes
@@ -93,19 +98,102 @@ import com.celzero.bravedns.util.Utilities.isPlayStoreFlavour
 import com.celzero.bravedns.util.Utilities.isWebsiteFlavour
 import com.celzero.bravedns.util.Utilities.showToastUiCentered
 import com.celzero.bravedns.util.handleFrostEffectIfNeeded
-import com.google.android.material.bottomnavigation.BottomNavigationView
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.snackbar.Snackbar
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.chrome.HomeChromeLayout
+import com.celzero.bravedns.ui.compose.chrome.HomeChromeDialog
+import com.celzero.bravedns.ui.compose.chrome.HomeChromeDialogContent
+import com.celzero.bravedns.ui.compose.chrome.ComposeSnackbarPresenter
+import com.celzero.bravedns.ui.compose.home.HomeTourAnchors
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.key
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import com.celzero.bravedns.ui.compose.ActivityFragmentContainer
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import android.Manifest
+import android.annotation.SuppressLint
+import android.net.VpnService
+import com.celzero.bravedns.util.Utilities.isAtleast37
+import com.celzero.bravedns.util.Utilities.isOtherVpnHasAlwaysOn
 import org.koin.android.ext.android.get
 import org.koin.android.ext.android.inject
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.milliseconds
 
-class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
+class HomeScreenActivity : BaseActivity() {
+    private var selectedNavigationItem by mutableIntStateOf(R.id.homeScreenFragment)
+    private var selectNavigationItem: ((Int) -> Boolean)? = null
+    private val chromeDialogs = mutableStateListOf<HomeChromeDialog>()
+    private var navigationHost: NavHostFragment? = null
+    private var navigationSetupRequested = false
+    private var navigationListenerInstalled = false
+
+    private fun selectBottomNavigationItem(itemId: Int) {
+        // The former reselected listener is a no-op, including programmatic selection.
+        if (selectedNavigationItem == itemId) return
+        if (selectNavigationItem?.invoke(itemId) == true) selectedNavigationItem = itemId
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("compose_bottom_navigation_selection", selectedNavigationItem)
+    }
+
+    private fun installComposeChrome(savedInstanceState: Bundle?) {
+        selectedNavigationItem = savedInstanceState?.getInt(
+            "compose_bottom_navigation_selection", R.id.homeScreenFragment
+        ) ?: R.id.homeScreenFragment
+        val anchors = HomeTourAnchors.forActivity(this)
+        setContentView(ComposeView(this).apply {
+            id = R.id.container
+            // Destination ComposeViews still receive and handle their own platform insets.
+            consumeWindowInsets = false
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                RethinkTheme {
+                    HomeChromeLayout(
+                        selectedItem = selectedNavigationItem,
+                        anchors = anchors,
+                        onSelect = ::selectBottomNavigationItem,
+                        bottomInsets = if (isAtleastO_MR1()) {
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                        } else WindowInsets(0, 0, 0, 0),
+                    ) {
+                        ActivityFragmentContainer(
+                            fragmentManager = supportFragmentManager,
+                            containerId = R.id.fragment_container,
+                            modifier = Modifier.fillMaxSize(),
+                            primaryNavigationHost = true,
+                            createFragment = { NavHostFragment.create(R.navigation.app_navigation) },
+                            onFragmentReady = { fragment ->
+                                navigationHost = fragment as NavHostFragment
+                                if (navigationSetupRequested) setupNavigationItemSelectedListener()
+                            },
+                        )
+                    }
+                    chromeDialogs.forEach { dialog ->
+                        key(dialog) { HomeChromeDialogContent(dialog) { chromeDialogs.remove(dialog) } }
+                    }
+                }
+            }
+        })
+    }
+
     private val persistentState by inject<PersistentState>()
     private val appUpdateManager by inject<AppUpdater>()
     private val inAppMessageProvider by inject<InAppMessageProvider>()
@@ -113,9 +201,31 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
     private val appConfig by inject<AppConfig>()
     private val smartDnsEndpointRepository by inject<SmartDnsEndpointRepository>()
 
+    // two launchers encode check interactivity at registration; the framework
+    // redelivers flow results across recreation/process death
+    private val interactiveUpdateFlowLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK) {
+                Logger.i(LOG_TAG_APP_UPDATE, "update flow accepted")
+            } else {
+                Logger.w(LOG_TAG_APP_UPDATE, "update flow not completed, opening store page")
+                Utilities.openPlayStorePage(this)
+            }
+        }
+
+    private val silentUpdateFlowLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK) {
+                Logger.i(LOG_TAG_APP_UPDATE, "auto update flow accepted")
+            } else {
+                Logger.i(LOG_TAG_APP_UPDATE, "auto update flow not completed, code: ${result.resultCode}")
+            }
+        }
+
     // TODO: see if this can be replaced with a more robust solution
     // keep track of when app went to background
     private var appInBackground = false
+    private var restoreRestartScheduled: Boolean = false
 
     // TODO - #324 - Usage of isDarkTheme() in all activities.
     private fun Context.isDarkThemeOn(): Boolean {
@@ -126,16 +236,10 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
     override fun onCreate(savedInstanceState: Bundle?) {
         theme.applyStyle(getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
         super.onCreate(savedInstanceState)
+        installComposeChrome(savedInstanceState)
 
-        if (isAtleastO_MR1()) {
-            Logger.vv(LOG_TAG_UI, "Setting up window insets for Android 27+")
-            ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.nav_view)) { view, insets ->
-                val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-                view.updatePadding(bottom = systemBars.bottom) // Add bottom padding to keep icons visible
-                insets
-                WindowInsetsCompat.CONSUMED
-            }
-        }
+        // HomeChromeLayout reserves the top safe inset and the bottom navigation strip.
+        // Its Compose fragment host is created during composition, not synchronously here.
 
         if (isAtleastQ()) {
             val controller = WindowInsetsControllerCompat(window, window.decorView)
@@ -151,15 +255,32 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
 
         handleFrostEffectIfNeeded(persistentState.theme)
 
-        updateNewVersion()
+        val autoStartFromOnboarding =
+            intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true
+        intent?.removeExtra(EXTRA_AUTO_START_VPN)
+
+        val freshInstallSetupJob = updateNewVersion()
 
         setupNavigationItemSelectedListener()
 
+        val isBackupRestore = isBackupOrRestoreIntent()
 
         // handle intent receiver for backup/restore
         handleIntent()
 
+        if (autoStartFromOnboarding && !isBackupRestore) {
+            maybeAutoStartVpnAfterOnboarding(freshInstallSetupJob)
+        }
+
         initUpdateCheck()
+
+        if (!Utilities.isFdroidFlavour()) {
+            io {
+                if (!InAppBillingHandler.isBillingClientSetup()) {
+                    runCatching { InAppBillingHandler.initiate(applicationContext) }
+                }
+            }
+        }
 
         observeAppState()
 
@@ -168,6 +289,12 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
         NewSettingsManager.handleNewSettings()
 
         regenerateFirebaseTokenIfNeeded()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent()
     }
 
     override fun onResume() {
@@ -180,6 +307,10 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
         // Show any pending Play Billing in-app messages (payment recovery, grace-period
         // notices, etc.).  This is a no-op on non-Play flavors.
         inAppMessageProvider.showMessages(this)
+    }
+
+    override fun onPendingRestoreRestart() {
+        triggerRestoreRestart()
     }
 
     // check if app running on TV
@@ -196,30 +327,101 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
         return !this.isFinishing && !this.isDestroyed
     }
 
-    private fun handleIntent() {
-        val intent = this.intent ?: return
-        if (
-            intent.scheme?.equals(INTENT_SCHEME) == true &&
-            intent.data?.path?.contains(BACKUP_FILE_EXTN) == true
+    private fun isPostRestorePendingOrRestart(targetIntent: Intent? = this.intent): Boolean {
+        if (targetIntent?.getBooleanExtra(INTENT_RESTART_APP, false) == true) return true
+        return PreferenceManager.getDefaultSharedPreferences(this)
+            .getBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
+    }
+
+    private fun isBackupFileUri(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val name = BackupHelper.getBackupFileNameFromUri(this, uri)
+        if (name.endsWith(BACKUP_FILE_EXTN, ignoreCase = true) ||
+            name.endsWith(BACKUP_FILE_EXTN_ALPHA, ignoreCase = true)
         ) {
-            Logger.i(LOG_TAG_UI, "handleIntent: backup intent")
-            handleRestoreProcess(intent.data)
-        } else if (intent.scheme?.equals(INTENT_SCHEME) == true) {
-            Logger.i(LOG_TAG_UI, "handleIntent: restore intent")
+            return true
+        }
+        val path = uri.path.orEmpty()
+        return path.endsWith(BACKUP_FILE_EXTN, ignoreCase = true) ||
+            path.endsWith(BACKUP_FILE_EXTN_ALPHA, ignoreCase = true)
+    }
+
+    private fun handleIntent() {
+        val currentIntent = this.intent ?: return
+        val scheme = currentIntent.scheme
+        val isSupportedFileScheme =
+            scheme.equals(INTENT_SCHEME, ignoreCase = true) ||
+                scheme.equals("file", ignoreCase = true)
+
+        if (isSupportedFileScheme && currentIntent.data != null) {
+            val uri = currentIntent.data
+            currentIntent.data = null
+            if (isBackupFileUri(uri)) {
+                Logger.i(LOG_TAG_UI, "handleIntent: backup intent")
+                handleRestoreProcess(uri)
+            } else {
+                Logger.i(LOG_TAG_UI, "handleIntent: non-backup uri intent ($uri)")
+                val expectedExtension =
+                    if (Utilities.isAlphaBuild()) BACKUP_FILE_EXTN_ALPHA else BACKUP_FILE_EXTN
+                showToastUiCentered(
+                    this,
+                    getString(R.string.brbs_restore_invalid_file, expectedExtension),
+                    Toast.LENGTH_LONG
+                )
+            }
+        } else if (isSupportedFileScheme) {
+            Logger.i(LOG_TAG_UI, "handleIntent: restore intent with null data")
             showToastUiCentered(
                 this,
                 getString(R.string.brbs_restore_no_uri_toast),
                 Toast.LENGTH_SHORT
             )
-        } else if (intent.getBooleanExtra(INTENT_RESTART_APP, false)) {
+        }
+
+        if (isPostRestorePendingOrRestart(currentIntent)) {
+            currentIntent.removeExtra(INTENT_RESTART_APP)
             Logger.i(LOG_TAG_UI, "Restart from restore, so refreshing app database...")
             io {
                 // post-restore DB work must run here (fresh Room connections, post
                 // process restart): the restore worker's close()/reopen() cycle
                 // permanently poisons the previous process' RoomDatabase instances
-                RemoteFileTagUtil.moveFileToLocalDir(applicationContext, persistentState)
-                RestoreAgent.clearSubscriptionEntries(get<AppDatabase>())
-                rdb.refresh(RefreshDatabase.ACTION_REFRESH_RESTORE)
+                if (
+                    !Utilities.hasRemoteBlocklists(
+                        applicationContext,
+                        persistentState.remoteBlocklistTimestamp
+                    )
+                ) {
+                    RemoteFileTagUtil.moveFileToLocalDir(applicationContext, persistentState)
+                } else {
+                    RethinkBlocklistManager.readJson(
+                        applicationContext,
+                        RethinkBlocklistManager.DownloadType.REMOTE,
+                        persistentState.remoteBlocklistTimestamp
+                    )
+                }
+
+                if (
+                    persistentState.localBlocklistTimestamp > Constants.INIT_TIME_MS &&
+                        !Utilities.hasLocalBlocklists(
+                            applicationContext,
+                            persistentState.localBlocklistTimestamp
+                        )
+                ) {
+                    Logger.i(
+                        LOG_TAG_UI,
+                        "Local blocklist files missing after restore (ts=${persistentState.localBlocklistTimestamp}); disabling local blocklist until re-downloaded"
+                    )
+                    persistentState.localBlocklistTimestamp = Constants.INIT_TIME_MS
+                    persistentState.blocklistEnabled = false
+                }
+
+                RestoreAgent.reconcileSubscriptionEntries(get<AppDatabase>())
+                rdb.refresh(RefreshDatabase.ACTION_REFRESH_RESTORE) {
+                    PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                        .edit(commit = true) {
+                            putBoolean(BackupHelper.PREF_PENDING_POST_RESTORE, false)
+                        }
+                }
             }
         }
     }
@@ -230,6 +432,26 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
                 this,
                 getString(R.string.brbs_restore_no_uri_toast),
                 Toast.LENGTH_SHORT
+            )
+            return
+        }
+
+        // alpha builds accept only .rbka backups, other builds only .rbk
+        val expectedExtension =
+            if (Utilities.isAlphaBuild()) BACKUP_FILE_EXTN_ALPHA else BACKUP_FILE_EXTN
+        val fileName =
+            BackupHelper.getBackupFileNameFromUri(this, uri).ifBlank {
+                uri.path?.substringAfterLast('/').orEmpty()
+            }
+        if (fileName.isNotBlank() && !fileName.endsWith(expectedExtension, ignoreCase = true)) {
+            Logger.w(
+                LOG_TAG_UI,
+                "invalid backup file selected: $fileName, expected extension: $expectedExtension"
+            )
+            showToastUiCentered(
+                this,
+                getString(R.string.brbs_restore_invalid_file, expectedExtension),
+                Toast.LENGTH_LONG
             )
             return
         }
@@ -258,46 +480,82 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
     private fun showRestoreDialog(uri: Uri) {
         if (!isInForeground()) return
 
-        val builder = MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
-        builder.setTitle(R.string.brbs_restore_dialog_title)
-        builder.setMessage(R.string.brbs_restore_dialog_message)
-        builder.setPositiveButton(getString(R.string.brbs_restore_dialog_positive)) { _, _ ->
-            val workId = startRestore(uri)
-            observeRestoreWorker(workId)
-        }
-
-        builder.setNegativeButton(getString(R.string.lbl_cancel)) { _, _ ->
-            // no-op
-        }
-
-        builder.setCancelable(true)
-        val dialog = builder.create()
-        dialog.show()
+        chromeDialogs += HomeChromeDialog(
+            title = getString(R.string.brbs_restore_dialog_title),
+            message = getString(R.string.brbs_restore_dialog_message),
+            positiveLabel = getString(R.string.brbs_restore_dialog_positive),
+            negativeLabel = getString(R.string.lbl_cancel),
+            onPositive = {
+                startAndObserveRestore(uri)
+            },
+        )
     }
 
-    private fun startRestore(fileUri: Uri): java.util.UUID? {
-        Logger.i(LOG_TAG_BACKUP_RESTORE, "invoke worker to initiate the restore process")
-        val data = Data.Builder()
-        data.putString(BackupHelper.DATA_BUILDER_RESTORE_URI, fileUri.toString())
-
-        val importWorker =
-            OneTimeWorkRequestBuilder<RestoreAgent>()
-                .setInputData(data.build())
-                .setBackoffCriteria(
-                    BackoffPolicy.LINEAR,
-                    WorkRequest.MIN_BACKOFF_MILLIS,
-                    TimeUnit.MILLISECONDS
+    private fun startAndObserveRestore(fileUri: Uri) {
+        lifecycleScope.launch {
+            val active = withContext(Dispatchers.IO) {
+                BackupHelper.isBackupRestoreActive(this@HomeScreenActivity)
+            }
+            if (active) {
+                Logger.w(LOG_TAG_BACKUP_RESTORE, "backup/restore already active, dropping restore")
+                showToastUiCentered(
+                    this@HomeScreenActivity,
+                    getString(R.string.brbs_backup_restore_in_progress),
+                    Toast.LENGTH_SHORT
                 )
-                .addTag(RestoreAgent.TAG)
-                .build()
-        // unique work: a concurrent restore (double-tap or the other entry point)
-        // would close/copy the same database files simultaneously and corrupt them
-        WorkManager.getInstance(this).enqueueUniqueWork(
-            RestoreAgent.TAG,
-            ExistingWorkPolicy.KEEP,
-            importWorker
-        )
-        return importWorker.id
+                return@launch
+            }
+            try {
+                contentResolver.takePersistableUriPermission(
+                    fileUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {
+                // Non-persistable URI grants still remain valid for the active process/worker
+            }
+            Logger.i(LOG_TAG_BACKUP_RESTORE, "invoke worker to initiate the restore process")
+            val data = Data.Builder()
+            data.putString(BackupHelper.DATA_BUILDER_RESTORE_URI, fileUri.toString())
+
+            val importWorker =
+                OneTimeWorkRequestBuilder<RestoreAgent>()
+                    .setInputData(data.build())
+                    .setBackoffCriteria(
+                        BackoffPolicy.LINEAR,
+                        WorkRequest.MIN_BACKOFF_MILLIS,
+                        TimeUnit.MILLISECONDS
+                    )
+                    .addTag(RestoreAgent.TAG)
+                    .build()
+            // unique work shared with backup: a concurrent backup or restore would
+            // close/copy the same database files and corrupt them
+            val workManager = WorkManager.getInstance(applicationContext)
+            workManager.enqueueUniqueWork(
+                BackupHelper.BACKUP_RESTORE_WORK_NAME,
+                ExistingWorkPolicy.KEEP,
+                importWorker
+            )
+            val accepted = try {
+                withContext(Dispatchers.IO) {
+                    workManager.getWorkInfosForUniqueWork(BackupHelper.BACKUP_RESTORE_WORK_NAME)
+                        .get()
+                        .any { it.id == importWorker.id }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                true
+            }
+            if (!accepted) {
+                showToastUiCentered(
+                    this@HomeScreenActivity,
+                    getString(R.string.brbs_backup_restore_in_progress),
+                    Toast.LENGTH_SHORT
+                )
+                return@launch
+            }
+            observeRestoreWorker(importWorker.id)
+        }
     }
 
     private fun observeRestoreWorker(workId: java.util.UUID?) {
@@ -315,42 +573,50 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
                 "WorkManager state: ${workInfo.state} for ${RestoreAgent.TAG}"
             )
             if (WorkInfo.State.SUCCEEDED == workInfo.state) {
-                showToastUiCentered(
-                    this,
-                    getString(R.string.brbs_restore_complete_toast),
-                    Toast.LENGTH_SHORT
-                )
-                workManager.pruneWork()
-                // restart the app so that Room gets fresh SQLite connections
-                lifecycleScope.launch {
-                    delay(1000.milliseconds)
-                    restartApp()
-                }
+                val logsSkipped = workInfo.outputData.getBoolean(BackupHelper.DATA_LOGS_SKIPPED, false)
+                triggerRestoreRestart(logsSkipped)
             } else if (
                 WorkInfo.State.CANCELLED == workInfo.state ||
                 WorkInfo.State.FAILED == workInfo.state
             ) {
+                val reason = workInfo.outputData.getString(BackupHelper.DATA_ERROR_REASON)
+                val msgRes = BackupHelper.resolveRestoreErrorMessageRes(reason)
                 showToastUiCentered(
                     this,
-                    getString(R.string.brbs_restore_no_uri_toast),
-                    Toast.LENGTH_SHORT
+                    getString(msgRes),
+                    Toast.LENGTH_LONG
                 )
                 // no cancelAllWorkByTag here: the observed work is already terminal and
                 // a tag-scoped cancel would only kill a different, running restore
                 workManager.pruneWork()
+                if (
+                    BackupHelper.isRestoreRestartPending &&
+                    !BackupHelper.isRestoreRestartScheduled &&
+                    !restoreRestartScheduled
+                ) {
+                    restoreRestartScheduled = true
+                    BackupHelper.scheduleAppRestart(applicationContext)
+                }
             } else { // state == enqueued, running, blocked
                 // no-op
             }
         }
     }
 
-    private fun restartApp() {
-        val pm: PackageManager = packageManager
-        val intent = pm.getLaunchIntentForPackage(packageName) ?: return
-        val mainIntent = Intent.makeRestartActivityTask(intent.component)
-        mainIntent.putExtra(INTENT_RESTART_APP, true)
-        startActivity(mainIntent)
-        Runtime.getRuntime().exit(0)
+    private fun triggerRestoreRestart(logsSkipped: Boolean = false) {
+        if (BackupHelper.isRestoreRestartScheduled || restoreRestartScheduled) return
+        restoreRestartScheduled = true
+        val toastRes =
+            if (logsSkipped) R.string.brbs_restore_complete_logs_skipped_toast
+            else R.string.brbs_restore_complete_toast
+        showToastUiCentered(
+            this,
+            getString(toastRes),
+            Toast.LENGTH_LONG
+        )
+        WorkManager.getInstance(applicationContext).pruneWork()
+        // restart the app so that Room gets fresh SQLite connections
+        BackupHelper.scheduleAppRestart(applicationContext)
     }
 
     private fun observeAppState() {
@@ -373,16 +639,8 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
         if (persistentState.defaultDnsUrl.contains("dns.google.com")) {
             persistentState.defaultDnsUrl = Constants.DEFAULT_DNS_LIST[2].url
         }
-        moveRemoteBlocklistFileFromAsset()
-
-        try {
-            // /data/data/com.celzero.bravedns/shared_prefs/com.celzero.bravedns_preferences.xml
-            val prefs = getSharedPreferences("com.celzero.bravedns_preferences", MODE_PRIVATE)
-            val allowBypass = prefs.getBoolean("allow_bypass", false)
-            persistentState.privateIps = allowBypass
-        } catch (e: Exception) {
-            Logger.w(LOG_TAG_UI, "err reading shared prefs: ${e.message}", e)
-            persistentState.privateIps = isPlayStoreFlavour()
+        if (!isPostRestorePendingOrRestart(this.intent)) {
+            moveRemoteBlocklistFileFromAsset()
         }
 
         try {
@@ -465,7 +723,11 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
             // already there is a remote blocklist file available
             if (
                 persistentState.remoteBlocklistTimestamp >
-                Constants.PACKAGED_REMOTE_FILETAG_TIMESTAMP
+                Constants.PACKAGED_REMOTE_FILETAG_TIMESTAMP &&
+                Utilities.hasRemoteBlocklists(
+                    this@HomeScreenActivity,
+                    persistentState.remoteBlocklistTimestamp
+                )
             ) {
                 RethinkBlocklistManager.readJson(
                     this,
@@ -480,13 +742,55 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
     }
 
     private fun launchOnboardActivity() {
-        val intent = Intent(this, WelcomeActivity::class.java)
-        startActivity(intent)
+        val onboardIntent = Intent(this, WelcomeActivity::class.java)
+        intent?.data?.let { uri ->
+            onboardIntent.setDataAndType(uri, intent?.type)
+            onboardIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        intent?.extras?.let { onboardIntent.putExtras(it) }
+        startActivity(onboardIntent)
         finish()
     }
 
-    private fun updateNewVersion() {
-        if (!isNewVersion()) return
+    private fun isBackupOrRestoreIntent(): Boolean {
+        val currentIntent = this.intent ?: return false
+        return currentIntent.scheme?.equals(INTENT_SCHEME, ignoreCase = true) == true ||
+            currentIntent.scheme?.equals("file", ignoreCase = true) == true ||
+            isPostRestorePendingOrRestart(currentIntent)
+    }
+
+    @SuppressLint("InlinedApi")
+    private fun maybeAutoStartVpnAfterOnboarding(setupJob: Job?) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            setupJob?.join()
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                if (VpnController.state().activationRequested) return@withContext
+                if (isOtherVpnHasAlwaysOn(this@HomeScreenActivity)) return@withContext
+                if (
+                    isAtleast37() &&
+                    ContextCompat.checkSelfPermission(
+                        this@HomeScreenActivity,
+                        Manifest.permission.ACCESS_LOCAL_NETWORK
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return@withContext
+                }
+                val canStart = try {
+                    VpnService.prepare(this@HomeScreenActivity) == null
+                } catch (_: Exception) {
+                    false
+                }
+                if (canStart) {
+                    Logger.i(LOG_TAG_UI, "Auto-starting VPN after onboarding completion")
+                    VpnController.start(this@HomeScreenActivity)
+                }
+            }
+        }
+    }
+
+    private fun updateNewVersion(): Job? {
+        if (!isNewVersion()) return null
 
         val prevVersion = persistentState.appVersion
         // no need to show new settings on first time launch
@@ -501,21 +805,24 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
         persistentState.showWhatsNewChip = true
         persistentState.appUpdateTimeTs = System.currentTimeMillis()
 
-        // 53-v055u, exempt rethink as the firewall rules is now stricter compared to prev versions.
-        // remove this if we have a proper ui to communicate those to users.
-        if (prevVersion <= 53) {
+        val setupJob = if (prevVersion <= 53) {
             val rethinkUid = android.os.Process.myUid()
-            io {
+            val needsSmartDnsDefault = prevVersion == 0 && isPlayStoreFlavour()
+            lifecycleScope.launch(Dispatchers.IO) {
+                // 53-v055u, exempt rethink as the firewall rules is now stricter compared to prev versions.
+                // remove this if we have a proper ui to communicate those to users.
                 FirewallManager.exemptRethinkApp(rethinkUid)
+                if (needsSmartDnsDefault) {
+                    setDefaultSmartDnsPrivacyForNewInstalls()
+                }
             }
-        }
-
-        if (prevVersion == 0 && isPlayStoreFlavour()) {
-            io { setDefaultSmartDnsPrivacyForNewInstalls() }
+        } else {
+            null
         }
 
         // FIXME: remove this post v054
         removeThisMethod()
+        return setupJob
     }
 
     private fun isNewVersion(): Boolean {
@@ -573,21 +880,25 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
             return
         }
 
+        val launcher =
+            if (isInteractive == AppUpdater.UserPresent.INTERACTIVE) interactiveUpdateFlowLauncher
+            else silentUpdateFlowLauncher
+        val startFlow: (IntentSender) -> Unit = { sender ->
+            launcher.launch(IntentSenderRequest.Builder(sender).build())
+        }
+
         if (isGooglePlayServicesAvailable() && isPlayStoreFlavour()) {
             try {
                 appUpdateManager.checkForAppUpdate(
                     isInteractive,
                     this,
-                    installStateUpdatedListener
-                ) // Might be play updater or web updater
+                    installStateUpdatedListener,
+                    startFlow
+                )
             } catch (e: Exception) {
                 Logger.crash(LOG_TAG_APP_UPDATE, "err in app update check: ${e.message}", e)
                 runOnUiThread {
-                    showDownloadDialog(
-                        AppUpdater.InstallSource.STORE,
-                        getString(R.string.download_update_dialog_failure_title),
-                        getString(R.string.download_update_dialog_failure_message)
-                    )
+                    showDownloadDialog(UpdateDialogType.CHECK_FAILED)
                 }
             }
         } else {
@@ -596,16 +907,13 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
                     .checkForAppUpdate(
                         isInteractive,
                         this,
-                        installStateUpdatedListener
+                        installStateUpdatedListener,
+                        startFlow
                     ) // Always web updater
             } catch (e: Exception) {
                 Logger.e(LOG_TAG_APP_UPDATE, "Error in app (web) update check: ${e.message}", e)
                 runOnUiThread {
-                    showDownloadDialog(
-                        AppUpdater.InstallSource.OTHER,
-                        getString(R.string.download_update_dialog_failure_title),
-                        getString(R.string.download_update_dialog_failure_message)
-                    )
+                    showDownloadDialog(UpdateDialogType.CHECK_FAILED)
                 }
             }
         }
@@ -661,11 +969,7 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
             ) {
                 runOnUiThread {
                     if (isInteractive == AppUpdater.UserPresent.INTERACTIVE) {
-                        showDownloadDialog(
-                            installSource,
-                            getString(R.string.download_update_dialog_failure_title),
-                            getString(R.string.download_update_dialog_failure_message)
-                        )
+                        showDownloadDialog(UpdateDialogType.CHECK_FAILED)
                     }
                 }
             }
@@ -676,32 +980,24 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
             ) {
                 runOnUiThread {
                     if (isInteractive == AppUpdater.UserPresent.INTERACTIVE) {
-                        showDownloadDialog(
-                            installSource,
-                            getString(R.string.download_update_dialog_message_ok_title),
-                            getString(R.string.download_update_dialog_message_ok)
-                        )
+                        showDownloadDialog(UpdateDialogType.UP_TO_DATE)
                     }
                 }
             }
 
             override fun onUpdateAvailable(installSource: AppUpdater.InstallSource) {
                 runOnUiThread {
-                    showDownloadDialog(
-                        installSource,
-                        getString(R.string.download_update_dialog_title),
-                        getString(R.string.download_update_dialog_message)
-                    )
+                    if (installSource == AppUpdater.InstallSource.STORE) {
+                        showDownloadDialog(UpdateDialogType.UPDATE_AVAILABLE_STORE)
+                    } else {
+                        showDownloadDialog(UpdateDialogType.UPDATE_AVAILABLE_OTHER)
+                    }
                 }
             }
 
             override fun onUpdateQuotaExceeded(installSource: AppUpdater.InstallSource) {
                 runOnUiThread {
-                    showDownloadDialog(
-                        installSource,
-                        getString(R.string.download_update_dialog_trylater_title),
-                        getString(R.string.download_update_dialog_trylater_message)
-                    )
+                    showDownloadDialog(UpdateDialogType.QUOTA_EXCEEDED)
                 }
             }
         }
@@ -709,97 +1005,63 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
     private fun showUpdateCompleteSnackbar() {
         try {
             val container: View = findViewById(R.id.container)
-            val snack =
-                Snackbar.make(
-                    container,
-                    getString(R.string.update_complete_snack_message),
-                    Snackbar.LENGTH_INDEFINITE
-                )
-            snack.setAction(getString(R.string.update_complete_action_snack)) {
-                appUpdateManager.completeUpdate()
-            }
-            snack.setActionTextColor(ContextCompat.getColor(this, R.color.primaryLightColorText))
-            snack.show()
+            ComposeSnackbarPresenter(
+                view = container,
+                message = getString(R.string.update_complete_snack_message),
+                duration = ComposeSnackbarPresenter.LENGTH_INDEFINITE,
+                actionLabel = getString(R.string.update_complete_action_snack),
+                action = { appUpdateManager.completeUpdate() },
+                appearance = ComposeSnackbarPresenter.Appearance.Material,
+                actionColor = ContextCompat.getColor(this, R.color.primaryLightColorText),
+            ).show()
         } catch (e: Exception) {
             Logger.e(LOG_TAG_UI, "err showing update complete snackbar: ${e.message}", e)
         }
     }
 
-    private fun showDownloadDialog(
-        source: AppUpdater.InstallSource,
-        title: String,
-        message: String
-    ) {
+    internal enum class UpdateDialogType {
+        UPDATE_AVAILABLE_STORE,
+        UPDATE_AVAILABLE_OTHER,
+        UP_TO_DATE,
+        CHECK_FAILED,
+        QUOTA_EXCEEDED
+    }
+
+    internal fun showDownloadDialog(type: UpdateDialogType) {
         if (!isInForeground()) return
 
-        val builder = MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
-        builder.setTitle(title)
-
-        // Determine dialog type based on title to decide if it should be modal
-        val isUpdateAvailable = title == getString(R.string.download_update_dialog_title)
-        val isUpToDate = message == getString(R.string.download_update_dialog_message_ok)
-        val isError = message == getString(R.string.download_update_dialog_failure_message)
-        val isQuotaExceeded = message == getString(R.string.download_update_dialog_trylater_message)
-
-        // Adjust message for Play Store if needed
-        if (isUpdateAvailable && source == AppUpdater.InstallSource.STORE) {
-            // Play Store updates should use native UI, but if we reach here, show appropriate message
-            builder.setMessage("A new version is available. Please update from Play Store.")
-        } else {
-            builder.setMessage(message)
+        val store = type == UpdateDialogType.UPDATE_AVAILABLE_STORE
+        val dialog = when (type) {
+            UpdateDialogType.UPDATE_AVAILABLE_STORE, UpdateDialogType.UPDATE_AVAILABLE_OTHER ->
+                HomeChromeDialog(
+                    title = getString(R.string.download_update_dialog_title),
+                    message = getString(if (store) R.string.download_update_dialog_message_play
+                        else R.string.download_update_dialog_message),
+                    positiveLabel = getString(if (store) R.string.hs_download_positive_play_store
+                        else R.string.hs_download_positive_website),
+                    negativeLabel = getString(R.string.hs_download_negative_default),
+                    dismissible = false,
+                    onPositive = { if (store) Utilities.openPlayStorePage(this) else initiateDownload() },
+                    onNegative = { persistentState.lastAppUpdateCheck = System.currentTimeMillis() },
+                )
+            UpdateDialogType.UP_TO_DATE -> HomeChromeDialog(
+                getString(R.string.download_update_dialog_message_ok_title),
+                getString(R.string.download_update_dialog_message_ok),
+                getString(R.string.hs_download_positive_default)
+            )
+            UpdateDialogType.CHECK_FAILED -> HomeChromeDialog(
+                getString(R.string.download_update_dialog_failure_title),
+                getString(R.string.download_update_dialog_failure_message),
+                getString(R.string.hs_download_positive_default)
+            )
+            UpdateDialogType.QUOTA_EXCEEDED -> HomeChromeDialog(
+                getString(R.string.download_update_dialog_trylater_title),
+                getString(R.string.download_update_dialog_trylater_message),
+                getString(R.string.hs_download_positive_default)
+            )
         }
-
-        // Make dialog non-dismissible (modal) only when an actual update is available
-        // User cannot dismiss by tapping outside or pressing back button
-        // However, user can still choose "Remind me later" button
-        builder.setCancelable(!isUpdateAvailable)
-
-        when {
-            isUpdateAvailable -> {
-                // Update is available - modal dialog with explicit user choice
-                if (source == AppUpdater.InstallSource.STORE) {
-                    // For Play Store updates, this dialog rarely appears as Google's native UI handles it
-                    // But if it does appear, just show OK to dismiss (native UI should have been shown)
-                    builder.setPositiveButton(getString(R.string.hs_download_positive_default)) { dialogInterface, _ ->
-                        appUpdateManager.completeUpdate()
-                        dialogInterface.dismiss()
-                    }
-                    builder.setNegativeButton(getString(R.string.hs_download_negative_default)) { dialogInterface, _ ->
-                        persistentState.lastAppUpdateCheck = System.currentTimeMillis()
-                        dialogInterface.dismiss()
-                    }
-                } else {
-                    // For website version, open browser to download - this is the main use case
-                    builder.setPositiveButton(getString(R.string.hs_download_positive_website)) { dialogInterface, _ ->
-                        initiateDownload()
-                        dialogInterface.dismiss()
-                    }
-                    // Negative button allows user to postpone the update
-                    builder.setNegativeButton(getString(R.string.hs_download_negative_default)) { dialogInterface, _ ->
-                        persistentState.lastAppUpdateCheck = System.currentTimeMillis()
-                        dialogInterface.dismiss()
-                    }
-                }
-            }
-            isUpToDate || isError || isQuotaExceeded -> {
-                // Informational dialogs - dismissible with OK button
-                builder.setCancelable(true)
-                builder.setPositiveButton(getString(R.string.hs_download_positive_default)) { dialogInterface, _ ->
-                    dialogInterface.dismiss()
-                }
-            }
-            else -> {
-                // Fallback for any other case - make it dismissible
-                builder.setCancelable(true)
-                builder.setPositiveButton(getString(R.string.hs_download_positive_default)) { dialogInterface, _ ->
-                    dialogInterface.dismiss()
-                }
-            }
-        }
-
         try {
-            val dialog = builder.create()
-            dialog.show()
+            chromeDialogs += dialog
         } catch (e: Exception) {
             Logger.e(LOG_TAG_UI, "err showing download dialog: ${e.message}", e)
         }
@@ -849,8 +1111,7 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
                         else -> {
                             // Navigate home via the item-selected listener; an
                             // extra navigate here would replace the fragment twice.
-                            val btmNavView = findViewById<BottomNavigationView>(R.id.nav_view)
-                            btmNavView.selectedItemId = homeId
+                            selectBottomNavigationItem(homeId)
                         }
                     }
                 }
@@ -864,27 +1125,28 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
             .setPopUpTo(popUpTo, inclusive)
             .build()
 
-    /** Cached subscription state; same check the purchase screen redirects on. */
+    /**
+     * Cached subscription state; routes valid and expired non-revoked users to
+     * `R.id.rethinkPlusDashboardFragment` (`ServerSelectionFragment`), where expired users
+     * see the locked recovery/resubscribe dashboard. `NoPurchase` and `Revoked` still route
+     * to `R.id.rethinkPlus` (`RethinkPlusFragment`).
+     */
     private fun isRpnEntitled(): Boolean =
         try {
-            RpnProxyManager.hasValidSubscription()
+            RpnProxyManager.hasValidSubscription() || RpnProxyManager.hasExpiredSubscription()
         } catch (e: Exception) {
             Logger.w(LOG_TAG_UI, "isRpnEntitled: subscription check failed: ${e.message}", e)
             false
         }
 
     private fun setupNavigationItemSelectedListener() {
-        val btmNavView = findViewById<BottomNavigationView>(R.id.nav_view) ?: run {
-            Logger.w(LOG_TAG_UI, "setupNavigationItemSelectedListener: BottomNavigationView not found")
-            return
-        }
-
-        val navHostFragment =
-            supportFragmentManager.findFragmentById(R.id.fragment_container) as? NavHostFragment
-        val navController = navHostFragment?.navController ?: run {
-            Logger.w(LOG_TAG_UI, "setupNavigationItemSelectedListener: NavController not found")
-            return
-        }
+        navigationSetupRequested = true
+        // Composition can attach after onCreate. Install exactly once when the stable NavHost
+        // is available, without changing the startup/controller call order below onCreate.
+        if (navigationListenerInstalled) return
+        val navController = navigationHost?.navController ?: return
+        val btmNavView = findViewById<View>(R.id.container)
+        navigationListenerInstalled = true
 
         val homeId = R.id.homeScreenFragment
 
@@ -894,35 +1156,35 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
             when (destination.id) {
                 R.id.rethinkPlusDashboardFragment -> {
                     // Dashboard is a child of the rethinkPlus flow keep rethinkPlus checked.
-                    btmNavView.menu.findItem(R.id.rethinkPlus)?.isChecked = true
+                    selectedNavigationItem = R.id.rethinkPlus
                 }
                 R.id.rethinkPlus,
                 R.id.homeScreenFragment,
                 R.id.summaryStatisticsFragment,
                 R.id.configureFragment,
                 R.id.aboutFragment -> {
-                    // These are direct menu items: BottomNavigationView updates isChecked
-                    // automatically when selectedItemId is set; nothing extra needed here.
+                    // Direct destination changes intentionally do not synchronize the highlight.
+                    // Only the selection path updates it, preserving the existing behavior.
                 }
                 else -> { /* other destinations: no bottom-nav highlight change */ }
             }
         }
 
-        btmNavView.setOnItemSelectedListener { item ->
+        selectNavigationItem = selection@ { itemId ->
             val currentId = navController.currentDestination?.id
 
             // Prevent re-navigating if we are already on this destination (or its child).
             // For rethinkPlus this also covers rethinkPlusDashboardFragment.
-            val alreadyThere = when (item.itemId) {
+            val alreadyThere = when (itemId) {
                 R.id.rethinkPlus ->
                     currentId == R.id.rethinkPlus || currentId == R.id.rethinkPlusDashboardFragment
-                else -> currentId == item.itemId
+                else -> currentId == itemId
             }
-            if (alreadyThere) return@setOnItemSelectedListener false
+            if (alreadyThere) return@selection false
 
             // Defer so the selector animation renders before fragment inflation.
             btmNavView.post {
-                when (item.itemId) {
+                when (itemId) {
                     R.id.rethinkPlus -> {
                         // RPN is not available in alpha builds; show a "coming soon"
                         // toast and stay on the current destination.
@@ -960,7 +1222,7 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
 
                     else -> {
                         navController.navigate(
-                            item.itemId,
+                            itemId,
                             null,
                             bottomNavNavOptions(homeId, false)
                         )
@@ -970,11 +1232,13 @@ class HomeScreenActivity : BaseActivity(R.layout.activity_home_screen) {
             true
         }
 
-        // Tapping an already-selected tab is a no-op (don't re-navigate or recreate).
-        btmNavView.setOnItemReselectedListener { /* intentional no-op */ }
     }
 
     private fun io(f: suspend () -> Unit) {
         lifecycleScope.launch(Dispatchers.IO) { f() }
+    }
+
+    companion object {
+        const val EXTRA_AUTO_START_VPN = "extra_auto_start_vpn"
     }
 }

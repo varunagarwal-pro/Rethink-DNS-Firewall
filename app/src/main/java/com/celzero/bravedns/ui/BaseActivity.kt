@@ -26,11 +26,15 @@ import androidx.annotation.LayoutRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowInsetsControllerCompat
 import com.celzero.bravedns.R
+import com.celzero.bravedns.backup.BackupHelper
 import com.celzero.bravedns.service.PersistentState
+import com.celzero.bravedns.util.Logger
+import com.celzero.bravedns.util.Logger.LOG_TAG_UI
 import com.celzero.bravedns.util.TextSelectionGuard
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.isAtleastQ
+import com.celzero.bravedns.util.Utilities.isAtleastS
 import org.koin.android.ext.android.inject
 
 /**
@@ -52,7 +56,7 @@ import org.koin.android.ext.android.inject
  *
  * Example:
  * ```
- * class MyActivity : BaseActivity(R.layout.activity_my) {
+ * class MyActivity : BaseActivity() {
  *     override fun onCreate(savedInstanceState: Bundle?) {
  *         theme.applyStyle(Themes.getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
  *         super.onCreate(savedInstanceState)
@@ -97,6 +101,7 @@ abstract class BaseActivity(@LayoutRes contentLayoutId: Int = 0) :
         // behind the status bar, so the app must declare whether icons should be dark or
         // light; without this the icons default to white and are invisible on light surfaces.
         applyStatusBarAppearance()
+        applyOverlayWindowGuard()
     }
 
     override fun onPostCreate(savedInstanceState: Bundle?) {
@@ -105,20 +110,26 @@ abstract class BaseActivity(@LayoutRes contentLayoutId: Int = 0) :
         TextSelectionGuard.apply(findViewById(android.R.id.content))
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (BackupHelper.isRestoreRestartPending && !BackupHelper.isRestoreRestartScheduled) {
+            onPendingRestoreRestart()
+        }
+    }
+
+    /** Hook invoked when a background restore finished and requires a process restart. */
+    protected open fun onPendingRestoreRestart() {
+        BackupHelper.isRestoreRestartScheduled = true
+        BackupHelper.restartApp(applicationContext)
+    }
+
     /**
      * Caps the app content to [MAX_CONTENT_WIDTH_DP] and centers it horizontally on
      * expanded windows (foldables in the open state, tablets, split-screen).
      *
-     * The width cap is applied by mutating the existing content view's LayoutParams inside
-     * [android.R.id.content] (a FrameLayout), **not** by re-parenting it into a wrapper
-     * view. Re-parenting breaks bind-mode `ViewBinding` delegates
-     * (`viewBinding(Binding::bind)`): they resolve `android.R.id.content`'s child lazily
-     * on first binding access (which may happen in `onResume` or later, i.e. after
-     * [onPostCreate]) and hard-cast it to the layout's declared root type — an inserted
-     * wrapper view at index 0 turns that cast into a `ClassCastException`
-     * (cr: `MaxWidthFrameLayout cannot be cast to CoordinatorLayout` in
-     * `WgConfigEditorActivity`). Keeping the content view's identity intact avoids the
-     * crash for every activity without per-screen workarounds.
+     * The width cap updates the existing content view's LayoutParams inside
+     * [android.R.id.content] without re-parenting the Compose root. Keeping its
+     * identity and owners intact preserves composition and saved-state ownership.
      *
      * Windows narrower than the cap (regular phones) keep `MATCH_PARENT` width; wider
      * windows cap the child to [MAX_CONTENT_WIDTH_DP] and center it, so the window
@@ -153,6 +164,19 @@ abstract class BaseActivity(@LayoutRes contentLayoutId: Int = 0) :
         lp.width = target
         lp.gravity = Gravity.CENTER_HORIZONTAL
         child.layoutParams = lp
+    }
+
+    /**
+     * Blocks other apps' overlay windows (API 31+) while any app screen is visible,
+     * preventing tapjacking of firewall/VPN controls.
+     */
+    private fun applyOverlayWindowGuard() {
+        if (!isAtleastS()) return
+        try {
+            window.setHideOverlayWindows(true)
+        } catch (e: SecurityException) {
+            Logger.e(LOG_TAG_UI, "err hiding overlay windows: ${e.message}", e)
+        }
     }
 
     /**

@@ -15,9 +15,15 @@
  */
 package com.celzero.bravedns.ui.bottomsheet
 
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.trafficlogs.*
+
 import com.celzero.bravedns.util.Logger
 import com.celzero.bravedns.util.Logger.LOG_TAG_FIREWALL
 import android.content.Intent
+import com.celzero.bravedns.ui.activity.ConnIdLogsActivity
 import android.content.res.Configuration
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
@@ -25,11 +31,11 @@ import android.os.Bundle
 import android.text.Spanned
 import android.text.TextUtils
 import android.text.format.DateUtils
+import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -38,8 +44,6 @@ import com.celzero.bravedns.database.ConnectionTracker
 import com.celzero.bravedns.database.EventSource
 import com.celzero.bravedns.database.EventType
 import com.celzero.bravedns.database.Severity
-import com.celzero.bravedns.databinding.BottomSheetConnTrackBinding
-import com.celzero.bravedns.databinding.DialogInfoRulesLayoutBinding
 import com.celzero.bravedns.service.DomainRulesManager
 import com.celzero.bravedns.service.EventLogger
 import com.celzero.bravedns.service.FirewallManager
@@ -50,7 +54,6 @@ import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.ProxyManager.isNotLocalAndRpnProxy
 import com.celzero.bravedns.service.VpnController
 import com.celzero.bravedns.ui.activity.AppInfoActivity
-import com.celzero.bravedns.ui.custom.RuleStateSwitch
 import com.celzero.bravedns.util.Constants
 import com.celzero.bravedns.util.Protocol
 import com.celzero.bravedns.util.Themes
@@ -60,7 +63,7 @@ import com.celzero.bravedns.util.UIUtils.htmlToSpannedText
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.getIcon
 import com.celzero.bravedns.util.Utilities.showToastUiCentered
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.celzero.bravedns.ui.compose.wireguard.WgAlertDialogBuilder
 import com.google.common.collect.HashMultimap
 import com.google.common.collect.Multimap
 import com.google.gson.Gson
@@ -74,11 +77,8 @@ import java.util.Locale
 
 class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
 
-    private var _binding: BottomSheetConnTrackBinding? = null
-
-    private val b
-        get() = checkNotNull(_binding)
-        { "Binding accessed outside of view lifecycle" }
+    private var presentation: ConnectionDetailsState? = null
+    private val b get() = checkNotNull(presentation) { "Presentation accessed outside of view lifecycle" }
 
     private var info: ConnectionTracker? = null
 
@@ -87,18 +87,17 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
         const val INSTANCE_OBJ_RETHINKLOG = "RETHINKLOG"
     }
 
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View {
-        _binding = BottomSheetConnTrackBinding.inflate(inflater, container, false)
-        return b.root
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+        presentation = ConnectionDetailsState(requireContext())
+        return ComposeView(requireContext()).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { RethinkTheme { ConnectionDetailsContent(b) } }
+        }
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
-        _binding = null
+        presentation = null
     }
 
     override fun getTheme(): Int =
@@ -300,10 +299,10 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
 
     private fun displaySummaryDetails() {
         b.bsConnConnTypeSecondary.visibility = View.GONE
+        val isLogLvlDebugOrBelow = Logger.LoggerLevel.fromId(persistentState.goLoggerLevel.toInt())
+            ?.isLessThanOrEqualTo(Logger.LoggerLevel.DEBUG) == true
         // show connId and message if the log level is less than DEBUG
-        if (Logger.LoggerLevel.fromId(persistentState.goLoggerLevel.toInt())
-                ?.isLessThanOrEqualTo(Logger.LoggerLevel.DEBUG) == true
-        ) {
+        if (isLogLvlDebugOrBelow) {
             b.connectionMessage.text = "${info?.proxyDetails}; ${info?.rpid}; ${info?.connId}; ${info?.message}; ${info?.synack}"
         } else {
             b.connectionMessage.text = info?.message
@@ -452,6 +451,8 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
         b.bsConnRuleRowApp.setOnClickListener { showAppRuleOptionsDialog() }
         b.bsConnRuleRowIp.setOnClickListener { cycleIpRule() }
         b.bsConnRuleRowDomain.setOnClickListener { cycleDomainRule() }
+
+        setupConnIdClick()
     }
 
     /**
@@ -527,7 +528,7 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
                         ?: info?.appName?.takeIf { it.isNotBlank() }
                         ?: getString(R.string.lbl_app_rules)
                 val dialog =
-                    MaterialAlertDialogBuilder(requireContext(), R.style.App_Dialog_NoDim)
+                    WgAlertDialogBuilder(requireContext(), R.style.App_Dialog_NoDim)
                         .setTitle(title)
                         .setSingleChoiceItems(labels, appRuleLabelIndex(a, c)) { d, which ->
                             d.dismiss()
@@ -583,17 +584,17 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
      * the ip/domain rows pass a color attr so the verdict is visible at a
      * glance (light for no-rule, negative for block, positive for trust).
      */
-    private fun renderRuleState(view: TextView, text: String, colorAttr: Int = R.attr.primaryLightColorText) {
+    private fun renderRuleState(view: LogControlState, text: String, colorAttr: Int = R.attr.primaryLightColorText) {
         view.text = text
         view.setTextColor(fetchColor(requireContext(), colorAttr))
     }
 
     /** Switch glyph for an ip rule; bypass-universal is surfaced read-only. */
-    private fun ipRuleSwitchState(rule: IpRulesManager.IpRuleStatus): RuleStateSwitch.SwitchState {
+    private fun ipRuleSwitchState(rule: IpRulesManager.IpRuleStatus): LogRuleGlyph {
         return when (rule) {
-            IpRulesManager.IpRuleStatus.BLOCK -> RuleStateSwitch.SwitchState.OFF
-            IpRulesManager.IpRuleStatus.TRUST -> RuleStateSwitch.SwitchState.ON
-            else -> RuleStateSwitch.SwitchState.NEUTRAL
+            IpRulesManager.IpRuleStatus.BLOCK -> LogRuleGlyph.OFF
+            IpRulesManager.IpRuleStatus.TRUST -> LogRuleGlyph.ON
+            else -> LogRuleGlyph.NEUTRAL
         }
     }
 
@@ -649,6 +650,18 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
         val intent = Intent(requireContext(), AppInfoActivity::class.java)
         intent.putExtra(AppInfoActivity.INTENT_UID, uid)
         requireContext().startActivity(intent)
+    }
+
+    private fun setupConnIdClick() {
+        val cid = info?.connId.orEmpty()
+        b.connectionMessage.setOnClickListener(if (cid.isEmpty()) null else { _ -> openConnIdLogs(cid) })
+    }
+
+    private fun openConnIdLogs(cid: String) {
+        val intent = Intent(requireContext(), ConnIdLogsActivity::class.java)
+        intent.putExtra(ConnIdLogsActivity.EXTRA_CONN_ID, cid)
+        requireContext().startActivity(intent)
+        this.dismiss()
     }
 
     /**
@@ -719,9 +732,9 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
         renderRuleState(b.bsConnDomainRuleState, text, colorAttr)
         val switchState =
             when (status) {
-                DomainRulesManager.Status.BLOCK -> RuleStateSwitch.SwitchState.OFF
-                DomainRulesManager.Status.TRUST -> RuleStateSwitch.SwitchState.ON
-                DomainRulesManager.Status.NONE -> RuleStateSwitch.SwitchState.NEUTRAL
+                DomainRulesManager.Status.BLOCK -> LogRuleGlyph.OFF
+                DomainRulesManager.Status.TRUST -> LogRuleGlyph.ON
+                DomainRulesManager.Status.NONE -> LogRuleGlyph.NEUTRAL
             }
         b.bsConnDomainRuleSwitch.setRuleState(switchState)
     }
@@ -729,25 +742,6 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
     private fun showFirewallRulesDialog(blockedRule: String?) {
         if (blockedRule == null) return
 
-        val dialogBinding = DialogInfoRulesLayoutBinding.inflate(layoutInflater)
-        val builder = MaterialAlertDialogBuilder(requireContext(), R.style.App_Dialog_NoDim).setView(dialogBinding.root)
-        val lp = WindowManager.LayoutParams()
-        val dialog = builder.create()
-        dialog.show()
-        lp.copyFrom(dialog.window?.attributes)
-        lp.width = WindowManager.LayoutParams.MATCH_PARENT
-        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
-
-        dialog.setCancelable(true)
-        dialog.window?.attributes = lp
-        // keep the dialog within the app's max width on expanded windows (foldables/tablets)
-        UIUtils.capDialogWidth(dialog)
-
-        val heading = dialogBinding.infoRulesDialogRulesTitle
-        val okBtn = dialogBinding.infoRulesDialogCancelImg
-        val desc = dialogBinding.infoRulesDialogRulesDesc
-        val icon = dialogBinding.infoRulesDialogRulesIcon
-        icon.visibility = View.VISIBLE
         val headingText: String
         var descText: Spanned
 
@@ -794,14 +788,7 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
             descText = htmlToSpannedText(tempDesc)
         }
 
-        desc.text = descText
-        heading.text = headingText
-        icon.setImageDrawable(
-            ContextCompat.getDrawable(requireContext(), FirewallRuleset.getRulesIcon(blockedRule))
-        )
-
-        okBtn.setOnClickListener { dialog.dismiss() }
-        dialog.show()
+        b.infoDialog = LogInfoDialogState(headingText, descText, FirewallRuleset.getRulesIcon(blockedRule))
     }
 
     private fun formatText(groupNames: Multimap<String, String>): Spanned {
@@ -909,7 +896,7 @@ class ConnTrackerBottomSheet : BaseBottomSheetDialogFragment(), KoinComponent {
     }
 
     private fun logEvent(msg: String, details: String) {
-        eventLogger.log(EventType.FW_RULE_MODIFIED, Severity.LOW, msg, EventSource.UI, false, details)
+        eventLogger.log(EventType.FW_RULE_MODIFIED, Severity.LOW, msg, EventSource.UI, true, details)
     }
 
     private fun io(f: suspend () -> Unit) = lifecycleScope.launch(Dispatchers.IO) { f() }

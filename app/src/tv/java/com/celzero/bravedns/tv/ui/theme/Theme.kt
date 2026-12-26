@@ -10,28 +10,100 @@
 package com.celzero.bravedns.tv.ui.theme
 
 import androidx.compose.runtime.Composable
-import androidx.tv.material3.ExperimentalTvMaterial3Api
+import androidx.compose.ui.graphics.Color
 import androidx.tv.material3.MaterialTheme
-import androidx.tv.material3.darkColorScheme
 
 /**
- * Root theme for the `tv` flavor.
+ * Root theme for the `tv` flavor — Obsidian Graphite on Material 3 + tv-material.
  *
- * Android TV apps are almost universally dark-themed — the "ten-foot UI"
- * pattern assumes the device is in a living room and bright surfaces are
- * uncomfortable to look at from the couch. We therefore lock the TV
- * flavor to TV-Material 3's dark color scheme (no system-following
- * light/dark toggle).
+ * Android TV apps use dark themes for 10-foot living-room viewing.
+ * We lock the TV flavor to the neutral Obsidian Graphite dark scheme ([TvColors]) —
+ * no system-following light/dark toggle.
  *
- * Typography and component shapes are inherited from TV-Material 3
- * defaults, which already use larger text sizes than the phone Material
- * defaults — appropriate for 10-foot reading distance.
+ * `surfaceTint` is set to [Color.Transparent] so Material 3 tonal elevation
+ * never applies an unintended colored wash over neutral graphite cards or dialogs.
  */
-@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun RethinkTvTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(),
-        content = content,
-    )
+    androidx.compose.material3.MaterialTheme(
+        colorScheme = obsidianM3DarkColorScheme(),
+    ) {
+        MaterialTheme(
+            colorScheme = obsidianTvDarkColorScheme(),
+            typography = ExpressiveTypography,
+            shapes = TvShapes.ThemeShapes,
+            content = content,
+        )
+    }
 }
+
+private fun obsidianM3DarkColorScheme() = androidx.compose.material3.darkColorScheme(
+    primary = TvColors.Primary,
+    onPrimary = TvColors.OnPrimary,
+    primaryContainer = TvColors.PrimaryContainer,
+    onPrimaryContainer = TvColors.OnPrimaryContainer,
+    inversePrimary = TvColors.InversePrimary,
+    secondary = TvColors.Secondary,
+    onSecondary = TvColors.OnSecondary,
+    secondaryContainer = TvColors.SecondaryContainer,
+    onSecondaryContainer = TvColors.OnSecondaryContainer,
+    tertiary = TvColors.Tertiary,
+    onTertiary = TvColors.OnTertiary,
+    tertiaryContainer = TvColors.TertiaryContainer,
+    onTertiaryContainer = TvColors.OnTertiaryContainer,
+    background = TvColors.Background,
+    onBackground = TvColors.OnBackground,
+    surface = TvColors.Surface,
+    onSurface = TvColors.OnSurface,
+    surfaceVariant = TvColors.SurfaceVariant,
+    onSurfaceVariant = TvColors.OnSurfaceVariant,
+    surfaceTint = Color.Transparent,
+    inverseSurface = TvColors.InverseSurface,
+    inverseOnSurface = TvColors.InverseOnSurface,
+    error = TvColors.Error,
+    onError = TvColors.OnError,
+    errorContainer = TvColors.ErrorContainer,
+    onErrorContainer = TvColors.OnErrorContainer,
+    outline = TvColors.Border,
+    outlineVariant = TvColors.BorderVariant,
+    scrim = TvColors.Scrim,
+    surfaceBright = TvColors.SurfaceBright,
+    surfaceDim = TvColors.SurfaceDim,
+    surfaceContainer = TvColors.SurfaceContainer,
+    surfaceContainerHigh = TvColors.SurfaceContainerHigh,
+    surfaceContainerHighest = TvColors.SurfaceContainerHighest,
+    surfaceContainerLow = TvColors.SurfaceContainerLow,
+    surfaceContainerLowest = TvColors.SurfaceContainerLowest,
+)
+
+private fun obsidianTvDarkColorScheme() = androidx.tv.material3.darkColorScheme(
+    primary = TvColors.Primary,
+    onPrimary = TvColors.OnPrimary,
+    primaryContainer = TvColors.PrimaryContainer,
+    onPrimaryContainer = TvColors.OnPrimaryContainer,
+    inversePrimary = TvColors.InversePrimary,
+    secondary = TvColors.Secondary,
+    onSecondary = TvColors.OnSecondary,
+    secondaryContainer = TvColors.SecondaryContainer,
+    onSecondaryContainer = TvColors.OnSecondaryContainer,
+    tertiary = TvColors.Tertiary,
+    onTertiary = TvColors.OnTertiary,
+    tertiaryContainer = TvColors.TertiaryContainer,
+    onTertiaryContainer = TvColors.OnTertiaryContainer,
+    background = TvColors.Background,
+    onBackground = TvColors.OnBackground,
+    surface = TvColors.Surface,
+    onSurface = TvColors.OnSurface,
+    surfaceVariant = TvColors.SurfaceVariant,
+    onSurfaceVariant = TvColors.OnSurfaceVariant,
+    surfaceTint = Color.Transparent,
+    inverseSurface = TvColors.InverseSurface,
+    inverseOnSurface = TvColors.InverseOnSurface,
+    error = TvColors.Error,
+    onError = TvColors.OnError,
+    errorContainer = TvColors.ErrorContainer,
+    onErrorContainer = TvColors.OnErrorContainer,
+    border = TvColors.Border,
+    borderVariant = TvColors.BorderVariant,
+    scrim = TvColors.Scrim,
+)

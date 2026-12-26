@@ -15,9 +15,12 @@
  */
 package com.celzero.bravedns.ui.activity
 
+import androidx.activity.compose.setContent
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.networksettings.*
+import com.celzero.bravedns.ui.compose.wireguard.WgControlState
+
 import android.annotation.SuppressLint
-import com.celzero.bravedns.util.Logger
-import com.celzero.bravedns.util.Logger.LOG_TAG_PROXY
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -26,36 +29,21 @@ import android.content.res.Configuration.UI_MODE_NIGHT_YES
 import android.os.Bundle
 import android.text.format.DateUtils
 import android.view.View
-import android.view.MotionEvent
-import android.view.WindowManager
 import android.view.animation.Animation
 import android.view.animation.RotateAnimation
-import android.widget.ArrayAdapter
-import android.widget.CheckBox
-import android.widget.CompoundButton
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.Spinner
+import com.celzero.bravedns.ui.compose.wireguard.WgControlState as CompoundButton
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.widget.AppCompatImageView
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import by.kirich1409.viewbindingdelegate.viewBinding
 import com.celzero.bravedns.R
 import com.celzero.bravedns.data.AppConfig
-import com.celzero.bravedns.database.EventSource
-import com.celzero.bravedns.database.EventType
 import com.celzero.bravedns.database.ProxyEndpoint
 import com.celzero.bravedns.database.ProxyEndpoint.Companion.DEFAULT_PROXY_TYPE
 import com.celzero.bravedns.database.RefreshDatabase
 import com.celzero.bravedns.database.Severity
-import com.celzero.bravedns.databinding.DialogSetProxyBinding
-import com.celzero.bravedns.databinding.FragmentProxyConfigureBinding
 import com.celzero.bravedns.net.doh.Transaction
 import com.celzero.bravedns.rpnproxy.RpnProxyManager
-import com.celzero.bravedns.rpnproxy.RpnProxyManager.AUTO_SERVER_ID
-import com.celzero.bravedns.service.EventLogger
 import com.celzero.bravedns.service.FirewallManager
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.ProxyManager
@@ -66,8 +54,10 @@ import com.celzero.bravedns.ui.BaseActivity
 import com.celzero.bravedns.ui.bottomsheet.OrbotBottomSheet
 import com.celzero.bravedns.ui.fragment.RethinkPlusFragment
 import com.celzero.bravedns.ui.fragment.ServerSelectionFragment
-import com.celzero.bravedns.util.Constants
+import com.celzero.bravedns.util.Logger
+import com.celzero.bravedns.util.Logger.LOG_TAG_PROXY
 import com.celzero.bravedns.util.OrbotHelper
+import com.celzero.bravedns.util.SnackbarHelper.applySystemBarEdgeInsets
 import com.celzero.bravedns.util.SnackbarHelper.capitalizeWords
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.Themes.Companion.getCurrentTheme
@@ -76,35 +66,44 @@ import com.celzero.bravedns.util.UIUtils.openUrl
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.delay
 import com.celzero.bravedns.util.Utilities.isAtleastQ
-import com.celzero.bravedns.util.Utilities.isValidPort
 import com.celzero.bravedns.util.Utilities.showToastUiCentered
 import com.celzero.bravedns.util.handleFrostEffectIfNeeded
 import com.celzero.firestack.backend.Backend
 import com.celzero.firestack.backend.RouterStats
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.celzero.bravedns.ui.compose.networksettings.NetworkAlertDialogBuilder as MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.android.ext.android.inject
-import java.util.concurrent.TimeUnit
 
-class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
-    private val b by viewBinding(FragmentProxyConfigureBinding::bind)
+class ProxySettingsActivity : BaseActivity() {
+    private val b by lazy { ProxySettingsState(this) }
 
     private val persistentState by inject<PersistentState>()
     private val appConfig by inject<AppConfig>()
     private val orbotHelper by inject<OrbotHelper>()
-    private val eventLogger by inject<EventLogger>()
-    private val rdb by inject<RefreshDatabase>()
     private lateinit var animation: Animation
+    private var statusJob: Job? = null
 
     companion object {
         private const val REFRESH_TIMEOUT: Long = 4000
+        private const val STATUS_POLL_MS = 2_000L
         private const val ANIMATION_DURATION = 750L
         private const val ANIMATION_REPEAT_COUNT = -1
         private const val ANIMATION_PIVOT_VALUE = 0.5f
         private const val ANIMATION_START_DEGREE = 0.0f
         private const val ANIMATION_END_DEGREE = 360.0f
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        b.saveChecks(outState)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        b.restoreChecks(savedInstanceState)
     }
 
     private fun Context.isDarkThemeOn(): Boolean {
@@ -115,6 +114,7 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
     override fun onCreate(savedInstanceState: Bundle?) {
         theme.applyStyle(getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
         super.onCreate(savedInstanceState)
+        setContent { RethinkTheme { NetworkSettingsScreen(b.layout, b.refreshing.toMap()) } }
 
         handleFrostEffectIfNeeded(persistentState.theme)
 
@@ -149,17 +149,39 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
         handleProxyUi()
         displayWireguardUi()
         displayRpnUi()
+        // socks5 and http may have changed in their own screens
+        refreshSocks5Status()
+        refreshHttpStatus()
+        startStatusPolling()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        statusJob?.cancel()
+        statusJob = null
+    }
+
+    // keeps the wireguard / socks5 / http status lines (and their "x ago" times) current
+    private fun startStatusPolling() {
+        statusJob?.cancel()
+        statusJob =
+            lifecycleScope.launch {
+                while (true) {
+                    kotlinx.coroutines.delay(STATUS_POLL_MS)
+                    displayWireguardUi()
+                    refreshSocks5Status()
+                    refreshHttpStatus()
+                }
+            }
     }
 
     private fun initView() {
-        b.settingsActivityHttpProxyProgress.visibility = View.GONE
-
         if (Utilities.isFdroidFlavour()) {
             b.rpnHeader.visibility = View.GONE
             b.settingsActivityRpnContainer.visibility = View.GONE
         }
-        displayHttpProxyUi()
-        displaySocks5Ui()
+        b.settingsActivityHttpProxyContainer.visibility = View.VISIBLE
+        refreshHttpStatus()
     }
 
     private fun initClickListeners() {
@@ -170,75 +192,13 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
 
         b.wgRefresh.setOnClickListener { refresh(b.wgRefresh) }
 
-        b.settingsActivitySocks5Rl.setOnClickListener {
-            b.settingsActivitySocks5Switch.isChecked = !b.settingsActivitySocks5Switch.isChecked
-        }
+        b.settingsActivitySocks5Rl.setOnClickListener { openSocks5Screen() }
 
-        b.settingsActivitySocks5Switch.setOnCheckedChangeListener {
-            _: CompoundButton,
-            checked: Boolean ->
-            if (!checked) {
-                appConfig.removeProxy(AppConfig.ProxyType.SOCKS5, AppConfig.ProxyProvider.CUSTOM)
-                b.settingsActivitySocks5Desc.text =
-                    getString(R.string.settings_socks_forwarding_default_desc)
-                logEvent("Custom SOCKS5 Proxy disabled", "disabled custom SOCKS5 proxy")
-                return@setOnCheckedChangeListener
-            }
+        b.settingsActivitySocks5Img.setOnClickListener { openSocks5Screen() }
 
-            if (appConfig.getBraveMode().isDnsMode()) {
-                b.settingsActivitySocks5Switch.isChecked = false
-                return@setOnCheckedChangeListener
-            }
+        b.settingsActivityHttpProxyContainer.setOnClickListener { openHttpScreen() }
 
-            if (!appConfig.canEnableSocks5Proxy()) {
-                val s = persistentState.proxyProvider.lowercase().replaceFirstChar(Char::titlecase)
-                showToastUiCentered(
-                    this,
-                    getString(R.string.settings_socks5_disabled_error, s),
-                    Toast.LENGTH_SHORT,
-                )
-
-                b.settingsActivitySocks5Switch.isChecked = false
-                return@setOnCheckedChangeListener
-            }
-            io {
-                // initiate the refresh database, so that newly added apps can be listed
-                rdb.refresh(RefreshDatabase.ACTION_REFRESH_FORCE)
-                val endpoint = appConfig.getSocks5ProxyDetails()
-                if (endpoint == null) {
-                    uiCtx {
-                        showToastUiCentered(
-                            this,
-                            getString(R.string.blocklist_update_check_failure),
-                            Toast.LENGTH_SHORT,
-                        )
-                    }
-                    return@io
-                }
-                val packageName = endpoint.proxyAppName
-                val app = FirewallManager.getAppInfoByPackage(packageName)?.appName.orEmpty()
-                val m = ProxyManager.ProxyMode.get(endpoint.proxyMode)
-                if (m?.isCustomSocks5() == true) {
-                    val appNames: MutableList<String> = ArrayList()
-                    appNames.add(getString(R.string.settings_app_list_default_app))
-                    appNames.addAll(
-                        FirewallManager.getAllAppNamesSortedByVpnPermission(
-                            this@ProxySettingsActivity
-                        )
-                    )
-                    uiCtx { showSocks5ProxyDialog(endpoint, appNames, app) }
-                } else {
-                    val appNames: MutableList<String> = ArrayList()
-                    appNames.add(getString(R.string.settings_app_list_default_app))
-                    appNames.addAll(
-                        FirewallManager.getAllAppNamesSortedByVpnPermission(
-                            this@ProxySettingsActivity
-                        )
-                    )
-                    uiCtx { showSocks5ProxyDialog(endpoint, appNames, app) }
-                }
-            }
-        }
+        b.settingsActivityHttpProxyImg.setOnClickListener { openHttpScreen() }
 
         b.settingsActivityOrbotImg.setOnClickListener { handleOrbotUiEvent() }
 
@@ -247,97 +207,22 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
         b.settingsActivityWireguardContainer.setOnClickListener { openWireguardActivity() }
 
         b.settingsActivityWireguardImg.setOnClickListener { openWireguardActivity() }
-
-        b.settingsActivityHttpProxyContainer.setOnClickListener {
-            b.settingsActivityHttpProxySwitch.isChecked =
-                !b.settingsActivityHttpProxySwitch.isChecked
-        }
-
-        b.settingsActivityHttpProxySwitch.setOnCheckedChangeListener {
-            _: CompoundButton,
-            checked: Boolean ->
-            if (!checked) {
-                appConfig.removeProxy(AppConfig.ProxyType.HTTP, AppConfig.ProxyProvider.CUSTOM)
-                b.settingsActivityHttpProxyDesc.text = getString(R.string.settings_https_desc)
-                return@setOnCheckedChangeListener
-            }
-
-            if (appConfig.getBraveMode().isDnsMode()) {
-                b.settingsActivityHttpProxySwitch.isChecked = false
-                return@setOnCheckedChangeListener
-            }
-
-            if (!appConfig.canEnableHttpProxy()) {
-                val s = persistentState.proxyProvider.lowercase().replaceFirstChar(Char::titlecase)
-                showToastUiCentered(
-                    this,
-                    getString(R.string.settings_https_disabled_error, s),
-                    Toast.LENGTH_SHORT,
-                )
-                b.settingsActivityHttpProxySwitch.isChecked = false
-                return@setOnCheckedChangeListener
-            }
-            io {
-                // initiate the refresh database, so that newly added apps can be listed
-                rdb.refresh(RefreshDatabase.ACTION_REFRESH_FORCE)
-                val endpoint =
-                    try {
-                        appConfig.getHttpProxyDetails()
-                    } catch (e: Exception) {
-                        Logger.e(LOG_TAG_PROXY, "err fetching HTTP proxy details: ${e.message}", e)
-                        null
-                    }
-                if (endpoint == null) {
-                    uiCtx {
-                        showToastUiCentered(
-                            this,
-                            getString(R.string.blocklist_update_check_failure),
-                            Toast.LENGTH_SHORT,
-                        )
-                    }
-                    return@io
-                }
-                val packageName = endpoint.proxyAppName
-                val app = FirewallManager.getAppInfoByPackage(packageName)
-                val m = ProxyManager.ProxyMode.get(endpoint.proxyMode)
-                if (m?.isCustomHttp() == true) {
-                    val appNames: MutableList<String> = ArrayList()
-                    appNames.add(getString(R.string.settings_app_list_default_app))
-                    appNames.addAll(
-                        FirewallManager.getAllAppNamesSortedByVpnPermission(
-                            this@ProxySettingsActivity
-                        )
-                    )
-                    uiCtx { showHttpProxyDialog(endpoint, appNames, app?.appName) }
-                } else {
-                    val appNames: MutableList<String> = ArrayList()
-                    appNames.add(getString(R.string.settings_app_list_default_app))
-                    appNames.addAll(
-                        FirewallManager.getAllAppNamesSortedByVpnPermission(
-                            this@ProxySettingsActivity
-                        )
-                    )
-                    uiCtx { showHttpProxyDialog(endpoint, appNames, app?.appName) }
-                }
-            }
-        }
     }
 
-    private fun refresh(iv: AppCompatImageView) {
+    private fun refresh(iv: WgControlState) {
         iv.isEnabled = false
-        iv.animation = animation
-        iv.startAnimation(animation)
+        b.startRefresh(iv, animation)
         io {
             if (RpnProxyManager.isRpnActive()) {
-                VpnController.refreshRpnProxy(Backend.RpnWin)
+                VpnController.refreshRpnProxy(Backend.RpnWin, "ui:proxySettings")
             }
-            VpnController.refreshOrPauseOrResumeOrReAddProxies()
+            VpnController.refreshOrPauseOrResumeOrReAddProxies("ui:proxySettings")
         }
         delay(REFRESH_TIMEOUT, lifecycleScope) {
             if (isFinishing) return@delay
 
             iv.isEnabled = true
-            iv.clearAnimation()
+            b.stopRefresh(iv)
             showToastUiCentered(this, getString(R.string.dc_refresh_toast), Toast.LENGTH_SHORT)
         }
     }
@@ -407,21 +292,11 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
                 }
 
                 if (!appConfig.canEnableOrbotProxy()) {
-                    val s =
-                        persistentState.proxyProvider.lowercase().replaceFirstChar(Char::titlecase)
-                    if (s.equals(AppConfig.ProxyProvider.CUSTOM.name, ignoreCase = true)) {
-                        showToastUiCentered(
-                            this,
-                            getString(R.string.settings_orbot_disabled_error),
-                            Toast.LENGTH_SHORT,
-                        )
-                    } else {
-                        showToastUiCentered(
-                            this,
-                            getString(R.string.settings_socks5_disabled_error, s),
-                            Toast.LENGTH_SHORT,
-                        )
-                    }
+                    showToastUiCentered(
+                        this,
+                        getString(R.string.settings_lock_down_proxy_desc),
+                        Toast.LENGTH_SHORT,
+                    )
                     return@uiCtx
                 }
 
@@ -449,50 +324,6 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
         bottomSheetFragment.show(this.supportFragmentManager, bottomSheetFragment.tag)
     }
 
-    private fun displayHttpProxyUi() {
-        val isCustomHttpProxyEnabled = appConfig.isCustomHttpProxyEnabled()
-        b.settingsActivityHttpProxyContainer.visibility = View.VISIBLE
-        b.settingsActivityHttpProxySwitch.isChecked = isCustomHttpProxyEnabled
-
-        if (!appConfig.isCustomHttpProxyEnabled()) return
-
-        io {
-            val endpoint =
-                try {
-                    appConfig.getHttpProxyDetails()
-                } catch (e: Exception) {
-                    Logger.e(
-                        LOG_TAG_PROXY,
-                        "Error fetching HTTP proxy details in displayHttpProxyUi: ${e.message}",
-                        e,
-                    )
-                    null
-                }
-            if (endpoint == null) {
-                uiCtx {
-                    showToastUiCentered(
-                        this,
-                        getString(R.string.blocklist_update_check_failure),
-                        Toast.LENGTH_SHORT,
-                    )
-                }
-                return@io
-            }
-            val m = ProxyManager.ProxyMode.get(endpoint.proxyMode) ?: return@io
-
-            // only update below ui if its custom http proxy
-            if (!m.isCustomHttp()) return@io
-
-            uiCtx {
-                b.settingsActivityHttpProxyContainer.visibility = View.VISIBLE
-                if (b.settingsActivityHttpProxySwitch.isChecked) {
-                    b.settingsActivityHttpProxyDesc.text =
-                        getString(R.string.settings_http_proxy_desc, endpoint.proxyIP)
-                }
-            }
-        }
-    }
-
     /**
      * Updates the RPN row description to reflect the current subscription / activation state.
      *
@@ -505,9 +336,15 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
     private fun displayRpnUi() {
         val isEnabled = RpnProxyManager.isRpnEnabled()
         val hasValidSub = RpnProxyManager.hasValidSubscription()
+        val isExpiredSub = RpnProxyManager.hasExpiredSubscription()
         val isActive = RpnProxyManager.isRpnActive()
 
         when {
+            isExpiredSub -> {
+                b.settingsActivityRpnDesc.text = getString(R.string.lbl_expired)
+                b.settingsActivityRpnIcon.alpha = 0.6f
+                b.wgRefresh.visibility = View.GONE
+            }
             isEnabled && isActive -> {
                 io {
                     val selectedConfigs = RpnProxyManager.getSelectedCCs()
@@ -551,13 +388,16 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
 
     /**
      * Navigates to the appropriate RPN screen:
-     * - If the user has an active/valid subscription → open [ServerSelectionFragment] so they can
-     *   manage which countries to proxy through.
+     * - If the user has an active/valid subscription or an expired non-revoked subscription
+     *   → open [ServerSelectionFragment] (inactive/recovery mode when expired).
      * - Otherwise → open [RethinkPlusFragment] (the purchase / sign-up flow).
      */
     private fun openRpnScreen() {
         val fragmentClass: Class<out androidx.fragment.app.Fragment> =
-            if (RpnProxyManager.isRpnEnabled() || RpnProxyManager.hasValidSubscription()) {
+            if (RpnProxyManager.isRpnEnabled() ||
+                RpnProxyManager.hasValidSubscription() ||
+                RpnProxyManager.hasExpiredSubscription()
+            ) {
                 ServerSelectionFragment::class.java
             } else {
                 RethinkPlusFragment::class.java
@@ -573,9 +413,16 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
         val activeWgs = WireguardManager.getActiveConfigs()
 
         if (activeWgs.isEmpty()) {
+            b.settingsActivityWireguardHeading.text = getString(R.string.setup_wireguard)
             b.settingsActivityWireguardDesc.text = getString(R.string.wireguard_description)
             return
         }
+        b.settingsActivityWireguardHeading.text =
+            resources.getQuantityString(
+                R.plurals.settings_wireguard_heading_on,
+                activeWgs.size,
+                activeWgs.size,
+            )
         io {
             var wgStatus = ""
             activeWgs.forEach {
@@ -655,7 +502,7 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
                 DateUtils.getRelativeTimeSpanString(
                         stats.lastOK,
                         now,
-                        DateUtils.MINUTE_IN_MILLIS,
+                        DateUtils.SECOND_IN_MILLIS,
                         DateUtils.FORMAT_ABBREV_RELATIVE,
                     )
                     .toString()
@@ -670,69 +517,111 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
         }
     }
 
-    private fun displaySocks5Ui() {
-        val isCustomSocks5Enabled = appConfig.isCustomSocks5Enabled()
-
-        b.settingsActivitySocks5Progress.visibility = View.GONE
-        b.settingsActivitySocks5Switch.isChecked = isCustomSocks5Enabled
-
-        if (!isCustomSocks5Enabled) {
+    // socks5 row: "name · host:port · status" while on; list and settings live in Socks5ConfigActivity
+    private fun refreshSocks5Status() {
+        if (!appConfig.isCustomSocks5Enabled()) {
+            b.settingsActivitySocks5Heading.text = getString(R.string.settings_socks5_heading)
+            b.settingsActivitySocks5Desc.text =
+                getString(R.string.settings_socks_forwarding_default_desc)
             return
         }
+        b.settingsActivitySocks5Heading.text =
+            getString(R.string.settings_proxy_heading_on, getString(R.string.lbl_socks5))
 
         io {
-            val endpoint: ProxyEndpoint? = appConfig.getSocks5ProxyDetails()
-            if (endpoint == null) {
-                uiCtx {
-                    showToastUiCentered(
-                        this,
-                        getString(R.string.blocklist_update_check_failure),
-                        Toast.LENGTH_SHORT,
-                    )
-                }
-                return@io
-            }
-            val m = ProxyManager.ProxyMode.get(endpoint.proxyMode) ?: return@io
-
-            // only update below ui if its custom http proxy
-            if (!m.isCustomSocks5()) return@io
-
-            if (
-                endpoint.proxyAppName.isNullOrBlank() ||
-                    endpoint.proxyAppName.equals(getString(R.string.settings_app_list_default_app))
-            ) {
-                uiCtx {
-                    b.settingsActivitySocks5Desc.text =
-                        getString(
-                            R.string.settings_socks_forwarding_desc_no_app,
-                            endpoint.proxyIP,
-                            endpoint.proxyPort.toString(),
-                        )
-                }
-            } else {
-                val app = FirewallManager.getAppInfoByPackage(endpoint.proxyAppName!!)
-                if (app == null) {
-                    uiCtx {
-                        b.settingsActivitySocks5Desc.text =
-                            getString(
-                                R.string.settings_socks_forwarding_desc_no_app,
-                                endpoint.proxyIP,
-                                endpoint.proxyPort.toString(),
-                            )
-                    }
+            val endpoint: ProxyEndpoint =
+                appConfig.getConnectedSocks5Proxy() ?: appConfig.getSocks5ProxyDetails() ?: return@io
+            val statusPair = VpnController.getProxyStatusById(ProxyManager.ID_S5_BASE)
+            val status = UIUtils.ProxyStatus.entries.find { it.id == statusPair.first }
+            val statusText =
+                if (status == null) {
+                    getString(R.string.status_waiting)
                 } else {
-                    uiCtx {
-                        b.settingsActivitySocks5Desc.text =
-                            getString(
-                                R.string.settings_socks_forwarding_desc,
-                                endpoint.proxyIP,
-                                endpoint.proxyPort.toString(),
-                                app.appName,
-                            )
-                    }
-                }
-            }
+                    getString(UIUtils.getProxyStatusStringRes(status.id))
+                }.replaceFirstChar(Char::titlecase)
+
+            val hostPort = "${endpoint.proxyIP}:${endpoint.proxyPort}"
+            val name = endpoint.proxyName.trim()
+            val showName =
+                name.isNotEmpty() &&
+                    !name.equals(AppConfig.ProxyType.SOCKS5.name, ignoreCase = true) &&
+                    name != hostPort
+            val base =
+                getString(
+                    R.string.two_argument_dot,
+                    hostPort,
+                    statusText,
+                )
+            val desc = if (showName) getString(R.string.two_argument_dot, name, base) else base
+            uiCtx { b.settingsActivitySocks5Desc.text = desc }
         }
+    }
+
+    private fun openSocks5Screen() {
+        if (!appConfig.canEnableSocks5Proxy()) {
+            showToastUiCentered(
+                this,
+                getString(R.string.settings_lock_down_proxy_desc),
+                Toast.LENGTH_SHORT,
+            )
+            return
+        }
+        startActivity(Socks5ConfigActivity.newIntent(this))
+    }
+
+    // http row: "name · http://host:port · status" while on; list and settings live in HttpProxyConfigActivity
+    private fun refreshHttpStatus() {
+        b.settingsActivityHttpProxyContainer.visibility = View.VISIBLE
+        if (!appConfig.isCustomHttpProxyEnabled()) {
+            b.settingsActivityHttpProxyHeading.text = getString(R.string.settings_https_heading)
+            b.settingsActivityHttpProxyDesc.text = getString(R.string.settings_https_desc)
+            return
+        }
+        b.settingsActivityHttpProxyHeading.text =
+            getString(R.string.settings_proxy_heading_on, getString(R.string.lbl_http))
+
+        io {
+            val endpoint: ProxyEndpoint =
+                appConfig.getConnectedHttpProxy() ?: appConfig.getHttpProxyDetails() ?: return@io
+            val statusPair = VpnController.getProxyStatusById(ProxyManager.ID_HTTP_BASE)
+            val status = UIUtils.ProxyStatus.entries.find { it.id == statusPair.first }
+            val statusText =
+                if (status == null) {
+                    getString(R.string.status_waiting)
+                } else {
+                    getString(UIUtils.getProxyStatusStringRes(status.id))
+                }.replaceFirstChar(Char::titlecase)
+
+            val displayEndpoint =
+                HttpProxyConfigActivity.redactEndpointDisplay(endpoint).ifBlank {
+                    endpoint.proxyIP.orEmpty()
+                }
+            val name = endpoint.proxyName.trim()
+            val showName =
+                name.isNotEmpty() &&
+                    !name.equals(AppConfig.ProxyType.HTTP.name, ignoreCase = true) &&
+                    name != displayEndpoint
+            val base =
+                getString(
+                    R.string.two_argument_dot,
+                    displayEndpoint,
+                    statusText,
+                )
+            val desc = if (showName) getString(R.string.two_argument_dot, name, base) else base
+            uiCtx { b.settingsActivityHttpProxyDesc.text = desc }
+        }
+    }
+
+    private fun openHttpScreen() {
+        if (!appConfig.canEnableHttpProxy()) {
+            showToastUiCentered(
+                this,
+                getString(R.string.settings_lock_down_proxy_desc),
+                Toast.LENGTH_SHORT,
+            )
+            return
+        }
+        startActivity(HttpProxyConfigActivity.newIntent(this))
     }
 
     private fun refreshOrbotUi() {
@@ -754,7 +643,7 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
                     return@uiCtx
                 }
 
-                when (appConfig.getProxyType()) {
+                when (appConfig.getOrbotProxyType()) {
                     AppConfig.ProxyType.HTTP.name -> {
                         b.settingsActivityHttpOrbotDesc.text = getString(R.string.orbot_bs_status_2)
                     }
@@ -796,193 +685,6 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
         }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun showSocks5ProxyDialog(
-        endpoint: ProxyEndpoint,
-        appNames: List<String>,
-        appName: String,
-    ) {
-        val dialogBinding = DialogSetProxyBinding.inflate(layoutInflater)
-        val builder =
-            MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim).setView(dialogBinding.root)
-        val lp = WindowManager.LayoutParams()
-        val dialog = builder.create()
-        lp.copyFrom(dialog.window?.attributes)
-        lp.width = WindowManager.LayoutParams.MATCH_PARENT
-        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
-
-        dialog.setCancelable(false)
-        dialog.window?.attributes = lp
-
-        val headerTxt: TextView = dialogBinding.dialogProxyHeader
-        val headerDesc: TextView = dialogBinding.dialogProxyHeaderDesc
-        val lockdownDesc: TextView = dialogBinding.dialogProxyHeaderLockdownDesc
-        val applyURLBtn = dialogBinding.dialogProxyApplyBtn
-        val cancelURLBtn = dialogBinding.dialogProxyCancelBtn
-        val appNameSpinner: Spinner = dialogBinding.dialogProxySpinnerAppname
-        val ipAddressEditText: EditText = dialogBinding.dialogProxyEditIp
-        val portEditText: EditText = dialogBinding.dialogProxyEditPort
-        val errorTxt: TextView = dialogBinding.dialogProxyErrorText
-        val userNameEditText: EditText = dialogBinding.dialogProxyEditUsername
-        val passwordEditText: EditText = dialogBinding.dialogProxyEditPassword
-        val udpBlockLayout: LinearLayout = dialogBinding.dialogProxyUdpHeader
-        val udpBlockCheckBox: CheckBox = dialogBinding.dialogProxyUdpCheck
-        val excludeAppLayout: LinearLayout = dialogBinding.dialogProxyExcludeAppsHeader
-        val excludeAppCheckBox: CheckBox = dialogBinding.dialogProxyExcludeAppsCheck
-
-        headerDesc.visibility = View.GONE
-        udpBlockCheckBox.isChecked = persistentState.getUdpBlocked()
-        excludeAppCheckBox.isChecked = !persistentState.excludeAppsInProxy
-        excludeAppCheckBox.isEnabled = !VpnController.isVpnLockdown()
-        lockdownDesc.visibility = if (VpnController.isVpnLockdown()) View.VISIBLE else View.GONE
-
-        if (VpnController.isVpnLockdown()) {
-            excludeAppCheckBox.alpha = 0.5f
-        }
-
-        val proxySpinnerAdapter =
-            ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, appNames)
-        appNameSpinner.adapter = proxySpinnerAdapter
-        if (!endpoint.proxyIP.isNullOrBlank()) {
-            ipAddressEditText.setText(endpoint.proxyIP, TextView.BufferType.EDITABLE)
-            portEditText.setText(endpoint.proxyPort.toString(), TextView.BufferType.EDITABLE)
-            userNameEditText.setText(endpoint.userName.toString(), TextView.BufferType.EDITABLE)
-            if (
-                !endpoint.proxyAppName.isNullOrBlank() &&
-                    endpoint.proxyAppName != getString(R.string.settings_app_list_default_app)
-            ) {
-
-                var position = 0
-                for ((i, item) in appNames.withIndex()) {
-                    if (item == appName) {
-                        position = i
-                    }
-                }
-                appNameSpinner.setSelection(position)
-            } else {
-                // no-op
-            }
-        } else {
-            ipAddressEditText.setText(Constants.SOCKS_DEFAULT_IP, TextView.BufferType.EDITABLE)
-            portEditText.setText(
-                Constants.SOCKS_DEFAULT_PORT.toString(),
-                TextView.BufferType.EDITABLE,
-            )
-        }
-
-        headerTxt.text = getString(R.string.settings_dns_proxy_dialog_header)
-        headerDesc.text = getString(R.string.settings_dns_proxy_dialog_app_desc)
-
-        if (persistentState.wgGlobalLockdown) {
-            appNameSpinner.setSelection(0)
-            appNameSpinner.alpha = 0.5f
-            appNameSpinner.setOnTouchListener { _, event ->
-                // the listener fires for every touch event (down, up); toast only once.
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    showToastUiCentered(
-                        this,
-                        getString(R.string.lockdown_check_setting_disabled),
-                        Toast.LENGTH_SHORT,
-                    )
-                }
-                true
-            }
-        }
-
-        lockdownDesc.setOnClickListener {
-            dialog.dismiss()
-            UIUtils.openVpnProfile(this)
-        }
-
-        excludeAppLayout.setOnClickListener {
-            excludeAppCheckBox.isChecked = !excludeAppCheckBox.isChecked
-            logEvent(
-                "loopback proxy forwarder apps SOCKS5 Proxy toggled",
-                "loopback proxy forwarder apps in SOCKS5 proxy: ${excludeAppCheckBox.isChecked}",
-            )
-        }
-
-        udpBlockLayout.setOnClickListener {
-            udpBlockCheckBox.isChecked = !udpBlockCheckBox.isChecked
-            logEvent(
-                "UDP Block in SOCKS5 Proxy toggled",
-                "UDP block in SOCKS5 proxy: ${udpBlockCheckBox.isChecked}",
-            )
-        }
-
-        applyURLBtn.setOnClickListener {
-            var port: Int? = 0
-            var isValid: Boolean
-            var isIPValid = true
-            var isUDPBlock = false
-            val ip: String = ipAddressEditText.text.toString()
-
-            if (ip.isBlank()) {
-                isIPValid = false
-                errorTxt.text = getString(R.string.settings_http_proxy_error_text3)
-                errorTxt.visibility = View.VISIBLE
-            }
-
-            try {
-                port = portEditText.text.toString().toInt() // can cause NumberFormatException
-                isValid =
-                    if (Utilities.isLanIpv4(ip)) {
-                        Utilities.isValidLocalPort(port)
-                    } else {
-                        isValidPort(port)
-                    }
-                if (!isValid) {
-                    errorTxt.text = getString(R.string.settings_http_proxy_error_text1)
-                }
-            } catch (e: NumberFormatException) {
-                Logger.w(LOG_TAG_PROXY, "err: ${e.message}", e)
-                errorTxt.text = getString(R.string.settings_http_proxy_error_text2)
-                isValid = false
-            }
-            if (udpBlockCheckBox.isChecked) {
-                isUDPBlock = true
-            }
-
-            persistentState.excludeAppsInProxy = !excludeAppCheckBox.isChecked
-
-            val userName: String = userNameEditText.text.toString()
-            val password: String = passwordEditText.text.toString()
-            if (isValid && isIPValid) {
-                // Do the Socks5 Proxy setting there
-                persistentState.setUdpBlocked(udpBlockCheckBox.isChecked)
-                val app = appNameSpinner.selectedItem.toString()
-                insertSocks5Endpoint(endpoint.id, ip, port, app, userName, password, isUDPBlock)
-                if (app == getString(R.string.settings_app_list_default_app)) {
-                    b.settingsActivitySocks5Desc.text =
-                        getString(
-                            R.string.settings_socks_forwarding_desc_no_app,
-                            ip,
-                            port.toString(),
-                        )
-                } else {
-                    b.settingsActivitySocks5Desc.text =
-                        getString(R.string.settings_socks_forwarding_desc, ip, port.toString(), app)
-                }
-                logEvent("Custom SOCKS5 Proxy set", "custom SOCKS5 proxy to $ip:$port, app: $app")
-                dialog.dismiss()
-            } else {
-                // no-op
-            }
-        }
-
-        cancelURLBtn.setOnClickListener {
-            b.settingsActivitySocks5Switch.isChecked = false
-            appConfig.removeProxy(AppConfig.ProxyType.SOCKS5, AppConfig.ProxyProvider.CUSTOM)
-            b.settingsActivitySocks5Desc.text =
-                getString(R.string.settings_socks_forwarding_default_desc)
-            dialog.dismiss()
-        }
-        dialog.show()
-        // Cap to 600dp on expanded windows; the MATCH_PARENT width set above would
-        // otherwise stretch the dialog edge-to-edge on foldables/tablets.
-        UIUtils.capDialogWidth(dialog)
-    }
-
     private fun handleProxyUi() {
         val canEnableProxy = appConfig.canEnableProxy()
         val isProxyLockdown = persistentState.wgGlobalLockdown
@@ -1002,292 +704,15 @@ class ProxySettingsActivity : BaseActivity(R.layout.fragment_proxy_configure) {
         b.settingsActivityOrbotImg.isEnabled = canEnableProxy
         b.settingsActivityOrbotContainer.isEnabled = canEnableProxy
 
-        // SOCKS5 and HTTP remain usable under proxy lockdown (app selection is
-        // disallowed in the proxy dialogs instead).
+        // SOCKS5 and HTTP remain usable under proxy lockdown (forwarder app selection is
+        // disallowed in their config screens instead).
         b.settingsActivitySocks5Rl.alpha = if (canEnableProxy) 1f else 0.5f
         b.settingsActivityHttpProxyContainer.alpha = if (canEnableProxy) 1f else 0.5f
-        b.settingsActivitySocks5Switch.isEnabled = canEnableProxy
-        b.settingsActivityHttpProxySwitch.isEnabled = canEnableProxy
 
         // Wireguard (gated only on canEnableProxy; it remains usable under proxy lockdown)
         b.settingsActivityWireguardImg.isEnabled = canEnableProxy
         b.settingsActivityWireguardContainer.isEnabled = canEnableProxy
         b.settingsActivityWireguardContainer.alpha = if (canEnableProxy) 1f else 0.5f
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun showHttpProxyDialog(
-        endpoint: ProxyEndpoint,
-        appNames: List<String>,
-        appName: String?,
-    ) {
-        val defaultHost = "http://127.0.0.1:8118"
-        var host: String
-        val dialogBinding = DialogSetProxyBinding.inflate(layoutInflater)
-        val builder =
-            MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim).setView(dialogBinding.root)
-        val lp = WindowManager.LayoutParams()
-        val dialog = builder.create()
-        dialog.show()
-        lp.copyFrom(dialog.window?.attributes)
-        lp.width = WindowManager.LayoutParams.MATCH_PARENT
-        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
-
-        dialog.setCancelable(false)
-        dialog.setCanceledOnTouchOutside(false)
-        dialog.window?.attributes = lp
-        // Cap to 600dp on expanded windows; the MATCH_PARENT width set above would
-        // otherwise stretch the dialog edge-to-edge on foldables/tablets.
-        UIUtils.capDialogWidth(dialog)
-
-        val headerTxt: TextView = dialogBinding.dialogProxyHeader
-        val headerDesc: TextView = dialogBinding.dialogProxyHeaderDesc
-        val lockdownDesc: TextView = dialogBinding.dialogProxyHeaderLockdownDesc
-        val applyURLBtn = dialogBinding.dialogProxyApplyBtn
-        val cancelURLBtn = dialogBinding.dialogProxyCancelBtn
-        val appNameSpinner: Spinner = dialogBinding.dialogProxySpinnerAppname
-        val ipAddressEditText: EditText = dialogBinding.dialogProxyEditIp
-        val portLl: LinearLayout = dialogBinding.dialogProxyPortHeader
-        val portEditText: EditText = dialogBinding.dialogProxyEditPort
-        val errorTxt: TextView = dialogBinding.dialogProxyErrorText
-        val userNameLl: LinearLayout = dialogBinding.dialogProxyUsernameHeader
-        val passwordLl: LinearLayout = dialogBinding.dialogProxyPasswordHeader
-        val udpBlockLl: LinearLayout = dialogBinding.dialogProxyUdpHeader
-        val excludeAppLayout: LinearLayout = dialogBinding.dialogProxyExcludeAppsHeader
-        val excludeAppCheckBox: CheckBox = dialogBinding.dialogProxyExcludeAppsCheck
-
-        // do not show the UDP block option for HTTP proxy
-        udpBlockLl.visibility = View.GONE
-        // do not show the port option for HTTP proxy
-        portLl.visibility = View.GONE
-        // do not show the username/password option for HTTP proxy
-        userNameLl.visibility = View.GONE
-        passwordLl.visibility = View.GONE
-        excludeAppCheckBox.isChecked = !persistentState.excludeAppsInProxy
-        excludeAppCheckBox.isEnabled = !VpnController.isVpnLockdown()
-        if (VpnController.isVpnLockdown()) {
-            excludeAppCheckBox.alpha = 0.5f
-        }
-        lockdownDesc.setOnClickListener {
-            dialog.dismiss()
-            UIUtils.openVpnProfile(this)
-        }
-        lockdownDesc.visibility = if (VpnController.isVpnLockdown()) View.VISIBLE else View.GONE
-
-        excludeAppLayout.setOnClickListener {
-            excludeAppCheckBox.isChecked = !excludeAppCheckBox.isChecked
-            logEvent(
-                "loopback proxy forwarder apps in HTTP Proxy toggled",
-                "loopback proxy forwarder apps in HTTP proxy: ${excludeAppCheckBox.isChecked}",
-            )
-        }
-
-        val proxySpinnerAdapter =
-            ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, appNames)
-        appNameSpinner.adapter = proxySpinnerAdapter
-        if (!endpoint.proxyIP.isNullOrBlank()) {
-            ipAddressEditText.setText(endpoint.proxyIP, TextView.BufferType.EDITABLE)
-            portEditText.setText(endpoint.proxyPort.toString(), TextView.BufferType.EDITABLE)
-            if (
-                !endpoint.proxyAppName.isNullOrBlank() &&
-                    endpoint.proxyAppName != getString(R.string.settings_app_list_default_app)
-            ) {
-                var position = 0
-                for ((i, item) in appNames.withIndex()) {
-                    if (item == appName) {
-                        position = i
-                    }
-                }
-                appNameSpinner.setSelection(position)
-            } else {
-                // no-op
-            }
-        } else {
-            ipAddressEditText.setText(defaultHost, TextView.BufferType.EDITABLE)
-        }
-
-        headerTxt.text = getString(R.string.http_proxy_dialog_heading)
-        headerDesc.text = getString(R.string.http_proxy_dialog_desc)
-
-        // Proxy lockdown: app selection is not allowed, force "None" (index 0) and
-        // inform the user if they attempt to change it.
-        if (persistentState.wgGlobalLockdown) {
-            appNameSpinner.setSelection(0)
-            appNameSpinner.alpha = 0.5f
-            appNameSpinner.setOnTouchListener { _, event ->
-                // the listener fires for every touch event (down, up); toast only once.
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    showToastUiCentered(
-                        this,
-                        getString(R.string.lockdown_check_setting_disabled),
-                        Toast.LENGTH_SHORT,
-                    )
-                }
-                true
-            }
-        }
-
-        applyURLBtn.setOnClickListener {
-            host = ipAddressEditText.text.toString()
-            var isHostValid = true
-
-            if (host.isBlank()) {
-                isHostValid = false
-                errorTxt.text = getString(R.string.settings_http_proxy_error_text3)
-                errorTxt.visibility = View.VISIBLE
-            }
-
-            if (isHostValid) {
-                errorTxt.visibility = View.INVISIBLE
-                insertHttpProxyEndpointDB(endpoint.id, host, appNameSpinner.selectedItem.toString())
-                dialog.dismiss()
-                persistentState.excludeAppsInProxy = !excludeAppCheckBox.isChecked
-                showToastUiCentered(
-                    this,
-                    getString(R.string.settings_http_proxy_toast_success),
-                    Toast.LENGTH_SHORT,
-                )
-                if (b.settingsActivityHttpProxySwitch.isChecked) {
-                    b.settingsActivityHttpProxyDesc.text =
-                        getString(R.string.settings_http_proxy_desc, host)
-                }
-                logEvent(
-                    "Custom HTTP Proxy set",
-                    "custom HTTP proxy to $host, app: ${appNameSpinner.selectedItem}",
-                )
-            }
-        }
-        cancelURLBtn.setOnClickListener {
-            dialog.dismiss()
-            appConfig.removeProxy(AppConfig.ProxyType.HTTP, AppConfig.ProxyProvider.CUSTOM)
-            b.settingsActivityHttpProxyDesc.text = getString(R.string.settings_https_desc)
-            b.settingsActivityHttpProxySwitch.isChecked = false
-        }
-    }
-
-    private fun insertSocks5Endpoint(
-        id: Int,
-        ip: String,
-        port: Int?,
-        appName: String,
-        userName: String,
-        password: String,
-        isUDPBlock: Boolean,
-    ) {
-        b.settingsActivitySocks5Switch.isEnabled = false
-        b.settingsActivitySocks5Switch.visibility = View.GONE
-        b.settingsActivitySocks5Progress.visibility = View.VISIBLE
-        delay(TimeUnit.SECONDS.toMillis(1L), lifecycleScope) {
-            b.settingsActivitySocks5Switch.isEnabled = true
-            b.settingsActivitySocks5Progress.visibility = View.GONE
-            b.settingsActivitySocks5Switch.visibility = View.VISIBLE
-        }
-        io {
-            val proxyName = ProxyManager.ProxyMode.SOCKS5.name
-            val mode = ProxyManager.ProxyMode.SOCKS5
-            val appPackage =
-                if (appName == getString(R.string.settings_app_list_default_app)) {
-                    ""
-                } else {
-                    FirewallManager.getPackageNameByAppName(appName).orEmpty()
-                }
-            val proxyEndpoint =
-                constructProxy(
-                    id,
-                    proxyName,
-                    mode,
-                    appPackage,
-                    ip,
-                    port ?: 0,
-                    userName,
-                    password,
-                    isUDPBlock,
-                )
-
-            if (proxyEndpoint != null) {
-                // insertSocks5Endpoint: 127.0.0.1, 10808, SOCKS5, Socks5, false
-                appConfig.updateCustomSocks5Proxy(proxyEndpoint)
-            }
-        }
-    }
-
-    private fun insertHttpProxyEndpointDB(id: Int, ip: String, appName: String) {
-        b.settingsActivityHttpProxySwitch.isEnabled = false
-        b.settingsActivityHttpProxySwitch.visibility = View.GONE
-        b.settingsActivityHttpProxyProgress.visibility = View.VISIBLE
-        delay(TimeUnit.SECONDS.toMillis(1L), lifecycleScope) {
-            b.settingsActivityHttpProxySwitch.isEnabled = true
-            b.settingsActivityHttpProxyProgress.visibility = View.GONE
-            b.settingsActivityHttpProxySwitch.visibility = View.VISIBLE
-        }
-        io {
-            val proxyName = Constants.HTTP
-            val mode = ProxyManager.ProxyMode.HTTP
-            val packageName =
-                if (appName == getString(R.string.settings_app_list_default_app)) {
-                    ""
-                } else {
-                    FirewallManager.getPackageNameByAppName(appName).orEmpty()
-                }
-            val proxyEndpoint =
-                constructProxy(
-                    id,
-                    proxyName,
-                    mode,
-                    packageName,
-                    ip,
-                    0,
-                    userName = "",
-                    password = "",
-                    false, /* isUdp */
-                )
-            if (proxyEndpoint != null) {
-                appConfig.updateCustomHttpProxy(proxyEndpoint)
-            }
-        }
-    }
-
-    private fun constructProxy(
-        id: Int,
-        name: String,
-        mode: ProxyManager.ProxyMode,
-        appName: String,
-        ip: String?,
-        port: Int,
-        userName: String,
-        password: String,
-        isUdp: Boolean,
-    ): ProxyEndpoint? {
-        if (ip.isNullOrEmpty()) {
-            Logger.w(LOG_TAG_PROXY, "cannot construct proxy with values ip: $ip, port: $port")
-            return null
-        }
-
-        if (mode == ProxyManager.ProxyMode.SOCKS5 && (!isValidPort(port))) {
-            Logger.w(LOG_TAG_PROXY, "cannot construct proxy with values ip: $ip, port: $port")
-            return null
-        }
-
-        return ProxyEndpoint(
-            id,
-            name,
-            mode.value,
-            proxyType = DEFAULT_PROXY_TYPE,
-            appName,
-            ip,
-            port,
-            userName,
-            password,
-            isSelected = true,
-            isCustom = true,
-            isUDP = isUdp,
-            modifiedDataTime = 0L,
-            latency = 0,
-        )
-    }
-
-    private fun logEvent(msg: String, details: String) {
-        eventLogger.log(EventType.PROXY_SWITCH, Severity.LOW, msg, EventSource.UI, false, details)
     }
 
     private fun io(f: suspend () -> Unit) {

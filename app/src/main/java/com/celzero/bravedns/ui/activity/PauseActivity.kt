@@ -24,9 +24,10 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import by.kirich1409.viewbindingdelegate.viewBinding
+import androidx.activity.compose.setContent
+import com.celzero.bravedns.ui.compose.RethinkTheme
+import com.celzero.bravedns.ui.compose.utilities.*
 import com.celzero.bravedns.R
-import com.celzero.bravedns.databinding.ActivityPauseBinding
 import com.celzero.bravedns.service.BraveVPNService
 import com.celzero.bravedns.service.FirewallManager
 import com.celzero.bravedns.service.PauseTimer.PAUSE_VPN_EXTRA_MILLIS
@@ -45,8 +46,8 @@ import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 import java.util.concurrent.TimeUnit
 
-class PauseActivity : BaseActivity(R.layout.activity_pause) {
-    private val b by viewBinding(ActivityPauseBinding::bind)
+class PauseActivity : BaseActivity() {
+    private val b by lazy { PauseUiState(this) }
     private val persistentState by inject<PersistentState>()
     @Volatile var j: CompletableJob? = null
 
@@ -63,6 +64,7 @@ class PauseActivity : BaseActivity(R.layout.activity_pause) {
         theme.applyStyle(Themes.getCurrentTheme(isDarkThemeOn(), persistentState.theme), true)
         super.onCreate(savedInstanceState)
 
+
         handleFrostEffectIfNeeded(persistentState.theme)
 
         if (isAtleastQ()) {
@@ -76,6 +78,7 @@ class PauseActivity : BaseActivity(R.layout.activity_pause) {
         observeAppState()
         observeTimer()
         openHomeScreenAndFinishIfNeeded()
+        setContent { RethinkTheme { PauseScreen(b) } }
     }
 
     private fun openHomeScreenAndFinishIfNeeded() {

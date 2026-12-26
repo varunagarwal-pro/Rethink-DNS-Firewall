@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 package com.celzero.bravedns.adapter
+import androidx.compose.runtime.*
+import com.celzero.bravedns.ui.compose.appdetails.*
+import com.celzero.bravedns.ui.compose.wireguard.WgAlertDialogBuilder
 
 import com.celzero.bravedns.util.Logger
 import com.celzero.bravedns.util.Logger.LOG_TAG_UI
@@ -29,16 +32,16 @@ import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import com.celzero.bravedns.R
 import com.celzero.bravedns.data.AppConnection
-import com.celzero.bravedns.databinding.ListItemAppIpDetailsBinding
 import com.celzero.bravedns.service.IpRulesManager
 import com.celzero.bravedns.ui.bottomsheet.AppIpRulesBottomSheet
+import com.celzero.bravedns.util.Constants.Companion.UID_EVERYBODY
 import com.celzero.bravedns.util.UIUtils
 import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.removeBeginningTrailingCommas
 import kotlin.math.log2
 
 class AppWiseIpsAdapter(val context: Context, val lifecycleOwner: LifecycleOwner, val uid: Int, val isAsn: Boolean = false) :
-    PagingDataAdapter<AppConnection, AppWiseIpsAdapter.ConnectionDetailsViewHolder>(DIFF_CALLBACK),
+    AppConnectionsPresenter(DIFF_CALLBACK),
     AppIpRulesBottomSheet.OnBottomSheetDialogFragmentDismiss {
 
     private var maxValue: Int = 0
@@ -60,16 +63,14 @@ class AppWiseIpsAdapter(val context: Context, val lifecycleOwner: LifecycleOwner
         private const val PERCENTAGE_MULTIPLIER = 100
     }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ConnectionDetailsViewHolder {
-        val itemBinding =
-            ListItemAppIpDetailsBinding.inflate(LayoutInflater.from(parent.context), parent, false)
-        return ConnectionDetailsViewHolder(itemBinding)
-    }
 
-    override fun onBindViewHolder(holder: ConnectionDetailsViewHolder, position: Int) {
-        val appConnection: AppConnection = getItem(position) ?: return
-        // updates the app-wise connections from network log to AppInfo screen
-        holder.update(appConnection)
+
+    @Composable
+    override fun Row(index: Int, connection: AppConnection, revision: Int) {
+        val state = remember(connection, revision) { AppIpsRowState() }
+        val holder = remember(connection, revision) { ConnectionDetailsViewHolder(state, index) }
+        LaunchedEffect(holder) { holder.update(connection) }
+        AppIpsRowContent(state)
     }
 
     private fun calculatePercentage(c: Double): Int {
@@ -90,8 +91,7 @@ class AppWiseIpsAdapter(val context: Context, val lifecycleOwner: LifecycleOwner
         }
     }
 
-    inner class ConnectionDetailsViewHolder(private val b: ListItemAppIpDetailsBinding) :
-        RecyclerView.ViewHolder(b.root) {
+    inner class ConnectionDetailsViewHolder(private val b: AppIpsRowState, private val absoluteAdapterPosition: Int) {
         fun update(conn: AppConnection) {
             displayTransactionDetails(conn)
             setupClickListeners(conn)
@@ -143,7 +143,7 @@ class AppWiseIpsAdapter(val context: Context, val lifecycleOwner: LifecycleOwner
         private fun displayTransactionDetails(conn: AppConnection) {
             b.acdCount.text = conn.count.toString()
             if (isAsn) {
-                b.acdIpAddress.text = conn.appOrDnsName
+                b.acdIpAddress.text = conn.appOrDnsName.orEmpty()
                 b.acdDomainName.text = conn.ipAddress
                 // in case of ASN, flag consists of country code, extract flag from it
                 val cc = Utilities.getFlag(conn.flag)
@@ -173,34 +173,34 @@ class AppWiseIpsAdapter(val context: Context, val lifecycleOwner: LifecycleOwner
             return removeBeginningTrailingCommas(d).replace(",,", ",").replace(",", ", ")
         }
 
+        private fun resolveIpStatus(ip: String): IpRulesManager.IpRuleStatus {
+            val status = IpRulesManager.getMostSpecificRuleMatch(uid, ip)
+            if (status != IpRulesManager.IpRuleStatus.NONE) return status
+            return IpRulesManager.getMostSpecificRuleMatch(UID_EVERYBODY, ip)
+        }
+
         private fun updateStatusUi(conn: AppConnection) {
-            if (conn.blocked) {
-                b.progress.setIndicatorColor(
-                    UIUtils.fetchToggleBtnColors(context, R.color.accentBad)
-                )
-            } else {
-                val status = IpRulesManager.getMostSpecificRuleMatch(conn.uid, conn.ipAddress)
-                when (status) {
-                    IpRulesManager.IpRuleStatus.NONE -> {
-                        b.progress.setIndicatorColor(
-                            UIUtils.fetchToggleBtnColors(context, R.color.accentGood)
-                        )
-                    }
-                    IpRulesManager.IpRuleStatus.BLOCK -> {
-                        b.progress.setIndicatorColor(
-                            UIUtils.fetchToggleBtnColors(context, R.color.accentBad)
-                        )
-                    }
-                    IpRulesManager.IpRuleStatus.BYPASS_UNIVERSAL -> {
-                        b.progress.setIndicatorColor(
-                            UIUtils.fetchToggleBtnColors(context, R.color.accentGood)
-                        )
-                    }
-                    IpRulesManager.IpRuleStatus.TRUST -> {
-                        b.progress.setIndicatorColor(
-                            UIUtils.fetchToggleBtnColors(context, R.color.accentGood)
-                        )
-                    }
+            val status = resolveIpStatus(conn.ipAddress)
+            when (status) {
+                IpRulesManager.IpRuleStatus.NONE -> {
+                    b.progress.setIndicatorColor(
+                        UIUtils.fetchColor(context, R.attr.colorOnSurfaceVariant)
+                    )
+                }
+                IpRulesManager.IpRuleStatus.BLOCK -> {
+                    b.progress.setIndicatorColor(
+                        UIUtils.fetchToggleBtnColors(context, R.color.accentBad)
+                    )
+                }
+                IpRulesManager.IpRuleStatus.BYPASS_UNIVERSAL -> {
+                    b.progress.setIndicatorColor(
+                        UIUtils.fetchToggleBtnColors(context, R.color.accentGood)
+                    )
+                }
+                IpRulesManager.IpRuleStatus.TRUST -> {
+                    b.progress.setIndicatorColor(
+                        UIUtils.fetchToggleBtnColors(context, R.color.accentGood)
+                    )
                 }
             }
 
@@ -221,7 +221,6 @@ class AppWiseIpsAdapter(val context: Context, val lifecycleOwner: LifecycleOwner
         // PagingDataAdapter does not support manual notifyItem* calls.
         // Calling notifyItemChanged on a PagingDataAdapter can cause
         // RecyclerView inconsistency crashes (IndexOutOfBoundsException).
-        // Always use refresh() to reload the current data from the PagingSource.
         refresh()
     }
 }

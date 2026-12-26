@@ -24,6 +24,8 @@ import android.content.res.Configuration
 import android.content.res.Configuration.UI_MODE_NIGHT_YES
 import android.os.Bundle
 import android.provider.Settings
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.net.toUri
 import androidx.core.view.WindowInsetsControllerCompat
 import com.celzero.bravedns.R
@@ -41,6 +43,8 @@ import com.celzero.bravedns.ui.activity.AppLockActivity
 import com.celzero.bravedns.ui.activity.FragmentHostActivity
 import com.celzero.bravedns.ui.activity.MiscSettingsActivity.BioMetricType
 import com.celzero.bravedns.ui.activity.PauseActivity
+import com.celzero.bravedns.ui.activity.RpnRemoteServiceActivity
+import com.celzero.bravedns.ui.activity.TunnelSettingsActivity
 import com.celzero.bravedns.ui.activity.WgMainActivity
 import com.celzero.bravedns.ui.fragment.RethinkPlusDashboardFragment
 import com.celzero.bravedns.util.Constants
@@ -52,9 +56,10 @@ import com.celzero.bravedns.util.Constants.Companion.NOTIF_INTENT_EXTRA_IAB_DEVI
 import com.celzero.bravedns.util.Constants.Companion.NOTIF_INTENT_EXTRA_IAB_DEVICE_NOT_REGISTERED_VALUE
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.Themes.Companion.getCurrentTheme
+import com.celzero.bravedns.util.Utilities
 import com.celzero.bravedns.util.Utilities.isAtleastQ
 import com.celzero.bravedns.util.handleFrostEffectIfNeeded
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.celzero.bravedns.ui.compose.wireguard.WgAlertDialogBuilder
 import org.koin.android.ext.android.inject
 
 class NotificationHandlerActivity: BaseActivity() {
@@ -67,6 +72,18 @@ class NotificationHandlerActivity: BaseActivity() {
         // Biometric authentication timeout durations (in milliseconds)
         private const val BIOMETRIC_TIMEOUT_FIVE_MIN_MS = 5L * 60L * 1000L
         private const val BIOMETRIC_TIMEOUT_FIFTEEN_MIN_MS = 15L * 60L * 1000L
+
+        // tv compose route (e.g. "rpn/dashboard"), read by TvHomeActivity
+        const val EXTRA_RPN_ROUTE = "com.celzero.bravedns.extra.RPN_ROUTE"
+
+        // class name, not a class literal: tv source set is absent in phone variants
+        private const val TV_HOME_ACTIVITY_CLASS = "com.celzero.bravedns.tv.ui.TvHomeActivity"
+        private const val TV_RPN_PLUS_ROUTE = "rpn/dashboard"
+        private const val TV_REMOTE_SERVICE_ROUTE = "proxy/rpn-remote-service"
+        private const val TV_HOME_ROUTE = "home"
+        private const val TV_WG_LIST_ROUTE = "wg/list"
+        private const val TV_APPS_ROUTE = "apps"
+        private const val TV_PAUSE_ROUTE = "settings/pause"
     }
 
     enum class TrampolineType {
@@ -78,6 +95,8 @@ class NotificationHandlerActivity: BaseActivity() {
         PURCHASE_CONFLICT,
         RPN_DEVICE_NOT_REGISTERED,
         DEVICE_AUTH_ERROR,
+        REMOTE_SERVICE,
+        BOOTSTRAP_DNS_UNREACHABLE,
         NONE
     }
 
@@ -93,7 +112,10 @@ class NotificationHandlerActivity: BaseActivity() {
         handleFrostEffectIfNeeded(persistentState.theme)
 
         // This is a trampoline activity that shows dialogs but no actual UI
-        setContentView(android.R.layout.activity_list_item)
+        setContentView(ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {}
+        })
         window.decorView.alpha = 0f // Make it invisible
 
         if (isAtleastQ()) {
@@ -113,13 +135,28 @@ class NotificationHandlerActivity: BaseActivity() {
     // firewall activity from notification action. Need to handle the pause state for those cases
     @Suppress("DEPRECATION")
     private fun handleNotificationIntent(intent: Intent) {
-        // app not started launch home screen
-        if (!VpnController.isOn()) {
+        if (isAppLocked()) {
             trampoline(TrampolineType.NONE, intent)
             return
         }
 
-        if (isAppLocked()) {
+        // Billing/registration errors and remote service alerts should still route when VPN is off.
+        val vpnOptionalType =
+            when {
+                isPurchaseConflictIntent(intent) -> TrampolineType.PURCHASE_CONFLICT
+                isDeviceNotRegisteredIntent(intent) -> TrampolineType.RPN_DEVICE_NOT_REGISTERED
+                isDeviceAuthErrorIntent(intent) -> TrampolineType.DEVICE_AUTH_ERROR
+                isRemoteServiceIntent(intent) -> TrampolineType.REMOTE_SERVICE
+                isBootstrapDnsUnreachableIntent(intent) -> TrampolineType.BOOTSTRAP_DNS_UNREACHABLE
+                else -> null
+            }
+        if (vpnOptionalType != null) {
+            trampoline(vpnOptionalType, intent)
+            return
+        }
+
+        // app not started launch home screen
+        if (!VpnController.isOn()) {
             trampoline(TrampolineType.NONE, intent)
             return
         }
@@ -136,12 +173,6 @@ class NotificationHandlerActivity: BaseActivity() {
                 TrampolineType.NEW_APP_INSTALL_DIALOG
             } else if (isWireGuardIntent(intent)) {
                 TrampolineType.WIREGUARD_ACTIVITY
-            } else if (isPurchaseConflictIntent(intent)) {
-                TrampolineType.PURCHASE_CONFLICT
-            } else if (isDeviceNotRegisteredIntent(intent)) {
-                TrampolineType.RPN_DEVICE_NOT_REGISTERED
-            } else if (isDeviceAuthErrorIntent(intent)) {
-                TrampolineType.DEVICE_AUTH_ERROR
             } else {
                 TrampolineType.NONE
             }
@@ -176,20 +207,19 @@ class NotificationHandlerActivity: BaseActivity() {
             TrampolineType.DEVICE_AUTH_ERROR -> {
                 launchDeviceAuthErrorAndFinish(intent)
             }
+            TrampolineType.REMOTE_SERVICE -> {
+                launchRemoteServiceAndFinish()
+            }
+            TrampolineType.BOOTSTRAP_DNS_UNREACHABLE -> {
+                launchBootstrapDnsSettingsAndFinish()
+            }
             TrampolineType.NONE -> {
                 launchHomeScreenAndFinish()
             }
         }
     }
 
-    /**
-     * Rebuilds the [ServerApiError.Conflict409] from the notification intent extras,
-     * re-posts it to [InAppBillingHandler.serverApiErrorLiveData], cancels the notification,
-     * then opens [RethinkPlusDashboardFragment]
-     *
-     * [RethinkPlusDashboardFragment.setupServerErrorObserver] observes the LiveData and will
-     * immediately show [com.celzero.bravedns.ui.bottomsheet.PurchaseConflictBottomSheet]
-     */
+    // rebuilds Conflict409 from extras, re-posts it, then opens the RPN dashboard
     private fun launchPurchaseConflictAndFinish(intent: Intent) {
         try {
             val operationName = intent.getStringExtra(PurchaseConflictNotifier.EXTRA_OPERATION)
@@ -216,29 +246,14 @@ class NotificationHandlerActivity: BaseActivity() {
 
             Logger.i(LOG_TAG_UI, "launchPurchaseConflictAndFinish: re-posted conflict409, op=$operation")
 
-            val hostIntent = FragmentHostActivity.createIntent(
-                context = this,
-                fragmentClass = RethinkPlusDashboardFragment::class.java,
-                args = Bundle()
-            ).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            startActivity(hostIntent)
-            finish()
+            launchRpnDashboardAndFinish()
         } catch (e: Exception) {
             Logger.e(LOG_TAG_UI, "launchPurchaseConflictAndFinish: error: ${e.message}", e)
             launchHomeScreenAndFinish()
         }
     }
 
-    /**
-     * Rebuilds [ServerApiError.DeviceNotRegistered] from the notification intent extras,
-     * re-posts it to [InAppBillingHandler.serverApiErrorLiveData], cancels the notification,
-     * then opens [RethinkPlusDashboardFragment]
-     *
-     * [RethinkPlusDashboardFragment.setupServerErrorObserver] will immediately show
-     * [com.celzero.bravedns.ui.bottomsheet.DeviceNotRegisteredBottomSheet]
-     */
+    // rebuilds DeviceNotRegistered from extras, re-posts it, then opens the dashboard
     private fun launchDeviceNotRegisteredAndFinish(intent: Intent) {
         try {
             val error = ServerApiError.DeviceNotRegistered(
@@ -247,37 +262,21 @@ class NotificationHandlerActivity: BaseActivity() {
                 deviceIdPrefix = intent.getStringExtra(DeviceNotRegisteredNotifier.EXTRA_DEVICE_ID_PREFIX) ?: ""
             )
 
-            // Re-post to LiveData on main thread so RethinkPlusDashboardFragment's observer
-            // picks it up and shows DeviceNotRegisteredBottomSheet automatically.
+            // observer in the dashboard picks this up and shows the error UI
             InAppBillingHandler.serverApiErrorLiveData.value = error
 
             DeviceNotRegisteredNotifier.cancel(this)
 
             Logger.i(LOG_TAG_UI, "launchDeviceNotRegisteredAndFinish: re-posted DeviceNotRegistered error")
 
-            val hostIntent = FragmentHostActivity.createIntent(
-                context = this,
-                fragmentClass = RethinkPlusDashboardFragment::class.java,
-                args = Bundle()
-            ).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            startActivity(hostIntent)
-            finish()
+            launchRpnDashboardAndFinish()
         } catch (e: Exception) {
             Logger.e(LOG_TAG_UI, "launchDeviceNotRegisteredAndFinish: error: ${e.message}", e)
             launchHomeScreenAndFinish()
         }
     }
 
-    /**
-     * Rebuilds [ServerApiError.Unauthorized401] from the notification intent extras,
-     * re-posts it to [InAppBillingHandler.serverApiErrorLiveData], cancels the notification,
-     * then opens [RethinkPlusDashboardFragment].
-     *
-     * [RethinkPlusDashboardFragment.setupServerErrorObserver] will immediately show
-     * [com.celzero.bravedns.ui.bottomsheet.DeviceAuthErrorBottomSheet].
-     */
+    // rebuilds Unauthorized401 from extras, re-posts it, then opens the dashboard
     private fun launchDeviceAuthErrorAndFinish(intent: Intent) {
         try {
             val operationName = intent.getStringExtra(DeviceAuthErrorNotifier.EXTRA_OPERATION)
@@ -294,28 +293,71 @@ class NotificationHandlerActivity: BaseActivity() {
                 deviceIdPrefix = intent.getStringExtra(DeviceAuthErrorNotifier.EXTRA_DEVICE_ID_PREFIX) ?: ""
             )
 
-            // Re-post to LiveData on the main thread so RethinkPlusDashboardFragment's observer
-            // picks it up and shows DeviceAuthErrorBottomSheet automatically.
+            // observer in the dashboard picks this up and shows the error UI
             InAppBillingHandler.serverApiErrorLiveData.value = error
 
             DeviceAuthErrorNotifier.cancel(this)
 
             Logger.i(LOG_TAG_UI, "launchDeviceAuthErrorAndFinish: re-posted Unauthorized401, op=$operation")
 
-            val hostIntent = FragmentHostActivity.createIntent(
-                context = this,
-                fragmentClass = RethinkPlusDashboardFragment::class.java,
-                args = Bundle()
-            ).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            startActivity(hostIntent)
-            finish()
+            launchRpnDashboardAndFinish()
         } catch (e: Exception) {
             Logger.e(LOG_TAG_UI, "launchDeviceAuthErrorAndFinish: error: ${e.message}", e)
             launchHomeScreenAndFinish()
         }
     }
+
+        // opens the RPN dashboard (tv routes via EXTRA_RPN_ROUTE) and finishes
+        private fun launchRpnDashboardAndFinish() {
+            if (Utilities.isTvFlavour()) {
+                launchTvHomeAndFinish(TV_RPN_PLUS_ROUTE)
+                return
+            }
+            val intent =
+                FragmentHostActivity.createIntent(
+                    context = this,
+                    fragmentClass = RethinkPlusDashboardFragment::class.java,
+                    args = Bundle()
+                )
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            startActivity(intent)
+            finish()
+        }
+
+        private fun launchRemoteServiceAndFinish() {
+            if (Utilities.isTvFlavour()) {
+                launchTvHomeAndFinish(TV_REMOTE_SERVICE_ROUTE)
+                return
+            }
+            val intent = Intent(this, RpnRemoteServiceActivity::class.java)
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            startActivity(intent)
+            finish()
+        }
+
+        private fun launchBootstrapDnsSettingsAndFinish() {
+            if (Utilities.isTvFlavour()) {
+                launchTvHomeAndFinish(TV_HOME_ROUTE)
+                return
+            }
+            val intent = Intent(this, TunnelSettingsActivity::class.java).apply {
+                putExtra(TunnelSettingsActivity.EXTRA_OPEN_BOOTSTRAP_DNS, true)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            startActivity(intent)
+            finish()
+        }
+
+        private fun launchTvHomeAndFinish(route: String?) {
+            val intent = Intent()
+            intent.setClassName(packageName, TV_HOME_ACTIVITY_CLASS)
+            if (!route.isNullOrEmpty()) {
+                intent.putExtra(EXTRA_RPN_ROUTE, route)
+            }
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            startActivity(intent)
+            finish()
+        }
 
     private fun isAppLocked(): Boolean {
         val authType = persistentState.biometricAuthType
@@ -331,23 +373,37 @@ class NotificationHandlerActivity: BaseActivity() {
         return true
     }
 
-    private fun launchHomeScreenAndFinish() {
-        // handle the app lock state then launch home screen
-        val intent = Intent(this, AppLockActivity::class.java)
-        intent.setPackage(this.packageName)
-        intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        startActivity(intent)
-        finish()
-    }
+        // tv builds have no touch home, proxy or app-info screens
+        private fun launchHomeScreenAndFinish() {
+            if (Utilities.isTvFlavour()) {
+                launchTvHomeAndFinish(TV_HOME_ROUTE)
+                return
+            }
+            // handle the app lock state then launch home screen
+            val intent = Intent(this, AppLockActivity::class.java)
+            intent.setPackage(this.packageName)
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            startActivity(intent)
+            finish()
+        }
 
-    private fun launchWireGuardActivityAndFinish() {
-        val intent = Intent(this, WgMainActivity::class.java)
-        intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        startActivity(intent)
-        finish()
-    }
+        private fun launchWireGuardActivityAndFinish() {
+            if (Utilities.isTvFlavour()) {
+                launchTvHomeAndFinish(TV_WG_LIST_ROUTE)
+                return
+            }
+            val intent = Intent(this, WgMainActivity::class.java)
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            startActivity(intent)
+            finish()
+        }
 
-    private fun launchFirewallActivityAndFinish(recvIntent: Intent) {
+        private fun launchFirewallActivityAndFinish(recvIntent: Intent) {
+            if (Utilities.isTvFlavour()) {
+                val tvUid = recvIntent.getIntExtra(Constants.NOTIF_INTENT_EXTRA_APP_UID, Int.MIN_VALUE)
+                launchTvHomeAndFinish(if (tvUid > 0) "$TV_APPS_ROUTE/$tvUid" else TV_APPS_ROUTE)
+                return
+            }
         // TODO: handle the app lock state then launch firewall activity
         val uid = recvIntent.getIntExtra(Constants.NOTIF_INTENT_EXTRA_APP_UID, Int.MIN_VALUE)
         Logger.d(LOG_TAG_VPN, "notification intent - new app installed, uid: $uid")
@@ -364,7 +420,11 @@ class NotificationHandlerActivity: BaseActivity() {
     }
 
     private fun handleAccessibilitySettings() {
-        val builder = MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
+        if (Utilities.isTvFlavour()) {
+            launchTvHomeAndFinish(TV_HOME_ROUTE)
+            return
+        }
+        val builder = WgAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
         builder.setTitle(R.string.lbl_action_required)
         builder.setMessage(R.string.alert_firewall_accessibility_regrant_explanation)
         builder.setPositiveButton(getString(R.string.univ_accessibility_crash_dialog_positive)) {
@@ -385,7 +445,11 @@ class NotificationHandlerActivity: BaseActivity() {
     }
 
     private fun showAppPauseDialog(trampolineType: TrampolineType, intent: Intent) {
-        val builder = MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
+        if (Utilities.isTvFlavour()) {
+            launchTvHomeAndFinish(TV_PAUSE_ROUTE)
+            return
+        }
+        val builder = WgAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
 
         builder.setTitle(R.string.notif_dialog_pause_dialog_title)
         builder.setMessage(R.string.notif_dialog_pause_dialog_message)
@@ -448,5 +512,17 @@ class NotificationHandlerActivity: BaseActivity() {
         if (intent.extras == null) return false
         val what = intent.extras?.getString(NOTIF_INTENT_EXTRA_IAB_DEVICE_AUTH_ERROR_NAME)
         return NOTIF_INTENT_EXTRA_IAB_DEVICE_AUTH_ERROR_VALUE == what
+    }
+
+    private fun isRemoteServiceIntent(intent: Intent): Boolean {
+        if (intent.extras == null) return false
+        val what = intent.extras?.getString(Constants.NOTIF_INTENT_EXTRA_REMOTE_SERVICE_NAME)
+        return Constants.NOTIF_INTENT_EXTRA_REMOTE_SERVICE_VALUE == what
+    }
+
+    private fun isBootstrapDnsUnreachableIntent(intent: Intent): Boolean {
+        if (intent.extras == null) return false
+        val what = intent.extras?.getString(Constants.NOTIF_INTENT_EXTRA_BOOTSTRAP_DNS_NAME)
+        return Constants.NOTIF_INTENT_EXTRA_BOOTSTRAP_DNS_VALUE == what
     }
 }

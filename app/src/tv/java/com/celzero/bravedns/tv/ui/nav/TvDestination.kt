@@ -9,17 +9,10 @@
  */
 package com.celzero.bravedns.tv.ui.nav
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Article
-import androidx.compose.material.icons.automirrored.filled.Rule
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Insights
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
+import com.celzero.bravedns.R
+import com.celzero.bravedns.util.Utilities
 
 /**
  * Top-level destinations surfaced in the TV navigation drawer.
@@ -33,30 +26,89 @@ import androidx.compose.ui.graphics.vector.ImageVector
  *   3. add the destination's root screen Composable to
  *      `app/src/tv/java/com/celzero/bravedns/tv/ui/<feature>/`.
  *
- * Order is the rendered order in the drawer, which is also the
- * order users will D-pad through. We follow the convention "most-used
- * first": Home, then the five control surfaces (DNS / Firewall / Apps
- * / Rules / Proxy), then the two visibility surfaces (Logs / Stats), then
- * Settings last (matching every Android TV launcher's convention of
- * parking Settings at the bottom).
+ * Order in the rail is returned by [visibleTvDestinations]:
+ * Home, RPN (paid-only), DNS, Firewall (housing Apps and Rules),
+ * Proxy, Activity ([Logs], housing Logs and Stats), and Settings.
  *
- * Paid RPN destinations (Checkout / PurchaseHistory / Customer
- * Support / RpnConfigDetail / RpnWinProxyDetails) are intentionally
- * excluded from the TV nav — the v1 TV release targets the F-Droid
- * channel which cannot ship billing.
+ * The paid [Rpn] destination renders only on billing-capable
+ * channels (see [visibleTvDestinations]); its sub-graph is contributed
+ * by the billing-capable TV variants via [TvPaidRoutes].
  */
 enum class TvDestination(
     val route: String,
-    val label: String,
-    val icon: ImageVector,
+    @StringRes val labelRes: Int,
+    @DrawableRes val iconRes: Int,
 ) {
-    Home("home", "Home", Icons.Filled.Home),
-    Dns("dns", "DNS", Icons.Filled.Dns),
-    Firewall("firewall", "Firewall", Icons.Filled.Shield),
-    Apps("apps", "Apps", Icons.Filled.Apps),
-    Rules("rules", "Rules", Icons.AutoMirrored.Filled.Rule),
-    Proxy("proxy", "Proxy", Icons.Filled.Hub),
-    Logs("logs", "Logs", Icons.AutoMirrored.Filled.Article),
-    Stats("stats", "Stats", Icons.Filled.Insights),
-    Settings("settings", "Settings", Icons.Filled.Settings),
+    Home("home", R.string.txt_home, R.drawable.tv_rail_home),
+    Apps("apps", R.string.apps_info_title, R.drawable.tv_rail_apps),
+    Rpn("rpn", R.string.rpn_title, R.drawable.tv_rail_rpn),
+    Proxy("proxy", R.string.settings_proxy_header, R.drawable.tv_rail_proxy),
+    Dns("dns", R.string.dns_mode_info_title, R.drawable.tv_rail_dns),
+    Firewall("firewall", R.string.firewall_mode_info_title, R.drawable.tv_rail_firewall),
+    Rules("rules", R.string.dc_block_heading, R.drawable.tv_rail_rules),
+    Stats("stats", R.string.title_statistics, R.drawable.tv_rail_stats),
+    Settings("settings", R.string.title_settings, R.drawable.tv_rail_settings),
+    Logs("logs", R.string.bsct_meta_activity, R.drawable.tv_rail_logs),
+}
+
+/**
+ * Drawer entries to render for this process: every destination except
+ * the paid [TvDestination.Rpn] entry, which requires (a) the
+ * billing-capable graph installed via [TvPaidRoutes] and (b) a channel
+ * that ships billing — the fdroid channel keeps its no-billing guarantee
+ * by never showing it.
+ */
+fun visibleTvDestinations(
+    paidVisible: Boolean = TvPaidRoutes.isInstalled && !Utilities.isFdroidFlavour(),
+): List<TvDestination> {
+    val destinations = listOfNotNull(
+        TvDestination.Home,
+        TvDestination.Rpn.takeIf { paidVisible },
+        TvDestination.Dns,
+        TvDestination.Firewall,
+        TvDestination.Proxy,
+        TvDestination.Logs,
+        TvDestination.Settings,
+    )
+    return destinations
+}
+
+internal const val TV_RPN_SERVERS_ROUTE = "rpn/servers"
+internal const val TV_RPN_CHECKOUT_PATTERN = "rpn/checkout?extend={extend}&resubscribe={resubscribe}"
+
+/**
+ * Returns true when [route] is the root screen for [dest] (including RPN's
+ * immediate hub targets).
+ */
+internal fun isDestinationRootRoute(dest: TvDestination, route: String?): Boolean {
+    if (route == null) return false
+    if (route == dest.route) return true
+    if (dest == TvDestination.Rpn) {
+        return route == TV_RPN_SERVERS_ROUTE || route == TV_RPN_CHECKOUT_PATTERN
+    }
+    return false
+}
+
+/**
+ * Resolves a NavHost route to its parent rail destination: either an
+ * exact top-level route or a prefixed sub-screen route. WireGuard
+ * sub-screens (wg/…) hang off the Proxy rail entry even though their
+ * routes are not "proxy/"-prefixed.
+ */
+fun parentDestinationForRoute(route: String?): TvDestination? {
+    if (route == null) return null
+    if (route.startsWith("proxy/rpn-")) return TvDestination.Rpn
+    if (route == "apps" || route.startsWith("apps/") || route == "rules" || route.startsWith("rules/")) {
+        return TvDestination.Firewall
+    }
+    if (route == "logs" || route.startsWith("logs?") || route.startsWith("logs/") ||
+        route == "stats" || route.startsWith("stats/")
+    ) {
+        return TvDestination.Logs
+    }
+    if (route.startsWith("wg/")) return TvDestination.Proxy
+    TvDestination.entries.firstOrNull {
+        route == it.route || route.startsWith(it.route + "/") || route.startsWith(it.route + "?")
+    }?.let { return it }
+    return null
 }

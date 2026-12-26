@@ -15,27 +15,28 @@
  */
 package com.celzero.bravedns.adapter
 
+import android.view.View
+import com.celzero.bravedns.ui.compose.wireguard.*
 import com.celzero.bravedns.util.Logger
 import com.celzero.bravedns.util.Logger.LOG_TAG_PROXY
+import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.content.Context
 import android.content.DialogInterface
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
-import android.view.LayoutInflater
-import android.view.ViewGroup
-import android.widget.ArrayAdapter
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
-import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
-import com.bumptech.glide.Glide
 import com.celzero.bravedns.R
 import com.celzero.bravedns.database.ProxyApplicationMapping
-import com.celzero.bravedns.databinding.ListItemWgIncludeAppsBinding
 import com.celzero.bravedns.service.FirewallManager
 import com.celzero.bravedns.service.ProxyManager
 import com.celzero.bravedns.service.ProxyManager.addProxyToApp
@@ -44,7 +45,7 @@ import com.celzero.bravedns.util.UIUtils
 import com.celzero.bravedns.util.Utilities.getDefaultIcon
 import com.celzero.bravedns.util.Utilities.getIcon
 import com.celzero.bravedns.util.Utilities.showToastUiCentered
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.celzero.bravedns.ui.compose.wireguard.WgAlertDialogBuilder as MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,9 +56,7 @@ class WgIncludeAppsAdapter(
     private val proxyName: String,
     private val onAppModified: (() -> Unit)? = null
 ) :
-    PagingDataAdapter<ProxyApplicationMapping, WgIncludeAppsAdapter.IncludedAppInfoViewHolder>(
-        DIFF_CALLBACK
-    ) {
+    WgPagingPresenter<ProxyApplicationMapping>(DIFF_CALLBACK) {
     private val packageManager: PackageManager = context.packageManager
 
     companion object {
@@ -84,24 +83,33 @@ class WgIncludeAppsAdapter(
             }
     }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): IncludedAppInfoViewHolder {
-        val itemBinding =
-            ListItemWgIncludeAppsBinding.inflate(LayoutInflater.from(parent.context), parent, false)
-        return IncludedAppInfoViewHolder(itemBinding)
-    }
 
-    override fun onBindViewHolder(holder: IncludedAppInfoViewHolder, position: Int) {
-        // Guard against stale positions during layout pass after data change
-        if (position !in 0..<itemCount) {
-            Logger.w(LOG_TAG_PROXY, "Invalid position $position for itemCount $itemCount")
-            return
+
+
+
+    @Composable override fun Content(modifier: Modifier) {
+        val owner = LocalLifecycleOwner.current
+
+        val version = revision
+        LazyColumn(modifier, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(itemCount) { index ->
+                val item = getItem(index)
+                if (item != null) {
+                    val state = remember(index) { WgAppRowState(context) }
+                    val holder = remember(state) { IncludedAppInfoViewHolder(state) }
+                    DisposableEffect(holder, index) {
+                        holder.bindingAdapterPosition = index
+                        onDispose { holder.bindingAdapterPosition = RecyclerView.NO_POSITION }
+                    }
+                    LaunchedEffect(item, version) { ; holder.update(item) }
+                    WgAppRow(state)
+                }
+            }
         }
-        val apps: ProxyApplicationMapping = getItem(position) ?: return
-        holder.update(apps)
     }
 
-    inner class IncludedAppInfoViewHolder(private val b: ListItemWgIncludeAppsBinding) :
-        RecyclerView.ViewHolder(b.root) {
+    inner class IncludedAppInfoViewHolder(private val b: WgAppRowState) {
+        var bindingAdapterPosition = RecyclerView.NO_POSITION
 
         fun update(mapping: ProxyApplicationMapping) {
             // capture item identity before async operations to prevent incorrect UI updates
@@ -112,14 +120,22 @@ class WgIncludeAppsAdapter(
             val itemProxyId = proxyId
 
             io {
+                ProxyManager.ensureLoaded()
                 // all proxies assigned to this uid and package
                 val proxyIdsForApp =
                     ProxyManager.getProxyIdsForApp(mapping.uid, mapping.packageName)
                 val isIncludedInCurrent = proxyIdsForApp.contains(itemProxyId)
+                val otherProxiesSummary =
+                    proxyIdsForApp
+                        .filter { it != itemProxyId }
+                        .map { ProxyManager.proxyDisplayName(it) }
+                        .distinct()
+                        .joinToString(", ")
+                        .takeIf { it.isNotEmpty() }
                 val isProxyExcluded = FirewallManager.isAppExcludedFromProxy(itemUid)
                 val hasInternetPerm = mapping.hasInternetPermission(packageManager)
                 val iconDrawable = getIcon(context, itemPackageName, itemAppName)
-                Logger.d(LOG_TAG_PROXY, "include(${mapping.appName}): $isIncludedInCurrent, $isProxyExcluded, $proxyName, $proxyId, $proxyIdsForApp, $isIncludedInCurrent")
+                Logger.d(LOG_TAG_PROXY, "include(${mapping.appName}): $isIncludedInCurrent, $isProxyExcluded, $proxyName, $proxyId, $proxyIdsForApp")
                 uiCtx {
                     // Update UI synchronously on the main thread
                     // enable/disable UI based on exclusion
@@ -156,15 +172,24 @@ class WgIncludeAppsAdapter(
                         b.wgIncludeAppListCheckbox.isClickable = true
                         b.wgIncludeAppListCheckbox.isFocusable = true
                     }
+                    b.wgIncludeAppListCheckbox.isEnabled = !isProxyExcluded
+                    b.wgIncludeAppListContainer.alpha = if (isProxyExcluded) 0.5f else 1.0f
 
                     b.wgIncludeAppListApkLabelTv.text = itemAppName
                     b.wgIncludeAppListApkLabelTv.alpha = if (hasInternetPerm) 1.0f else 0.4f
+
+                    if (otherProxiesSummary != null) {
+                        b.wgIncludeAppAppDescTv.text =
+                            context.getString(R.string.proxy_app_routed_via, otherProxiesSummary)
+                        b.wgIncludeAppAppDescTv.visibility = View.VISIBLE
+                    } else {
+                        b.wgIncludeAppAppDescTv.visibility = View.GONE
+                    }
 
                     // checkbox state purely based on membership in this proxyId
                     b.wgIncludeAppListCheckbox.isChecked = isIncludedInCurrent && !isProxyExcluded
                     setCardBackground(isIncludedInCurrent && !isProxyExcluded)
 
-                    // description text logic: show only other proxies (exclude current proxyId)
                     setupClickListeners(mapping, isProxyExcluded)
                     displayIcon(iconDrawable)
                 }
@@ -194,10 +219,7 @@ class WgIncludeAppsAdapter(
         }
 
         private fun displayIcon(drawable: Drawable?) {
-            Glide.with(context)
-                .load(drawable)
-                .error(getDefaultIcon(context))
-                .into(b.wgIncludeAppListApkIconIv)
+            b.wgIncludeAppListApkIconIv.setImageDrawable(drawable ?: getDefaultIcon(context))
         }
 
         private fun setCardBackground(isSelected: Boolean) {
@@ -239,8 +261,8 @@ class WgIncludeAppsAdapter(
         private fun updateProxyIdForApp(mapping: ProxyApplicationMapping, include: Boolean) {
             io {
                 if (include) {
-                    addProxyToApp(mapping.uid, mapping.packageName, proxyId, proxyName)
-                    Logger.i(LOG_TAG_PROXY, "Included app: ${mapping.uid}, $proxyId, $proxyName")
+                    val added = addProxyToApp(mapping.uid, mapping.packageName, proxyId, proxyName)
+                    Logger.i(LOG_TAG_PROXY, "Included app: ${mapping.uid}, $proxyId, $proxyName, added? $added")
                 } else {
                     removeProxyFromApp(mapping.uid, mapping.packageName, proxyId)
                     Logger.i(LOG_TAG_PROXY, "Removed app: ${mapping.uid}, $proxyId, $proxyName")
@@ -280,9 +302,7 @@ class WgIncludeAppsAdapter(
                 }
 
             builderSingle.setTitle(title)
-            val arrayAdapter =
-                ArrayAdapter<String>(context, android.R.layout.simple_list_item_activated_1)
-            arrayAdapter.addAll(packageList)
+
             builderSingle.setCancelable(false)
 
             // show list just for information, we operate on all uids for this package
@@ -318,8 +338,7 @@ class WgIncludeAppsAdapter(
                 .setNeutralButton(context.getString(R.string.ctbs_dialog_negative_btn)) { _: DialogInterface, _: Int ->
                 }
 
-            val alertDialog: AlertDialog = builderSingle.show()
-            alertDialog.listView.setOnItemClickListener { _, _, _, _ -> }
+            val alertDialog = builderSingle.show()
             alertDialog.setCancelable(false)
         }
     }

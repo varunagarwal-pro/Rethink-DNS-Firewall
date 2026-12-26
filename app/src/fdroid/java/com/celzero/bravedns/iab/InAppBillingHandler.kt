@@ -37,6 +37,7 @@ object InAppBillingHandler {
     const val ONE_TIME_PRODUCT_2YRS = "proxy-yearly-2"
     const val ONE_TIME_PRODUCT_5YRS = "proxy-yearly-5"
     const val ONE_TIME_TEST_PRODUCT_ID = "test_product"
+
     const val SUBS_PRODUCT_MONTHLY = "proxy-monthly"
     const val SUBS_PRODUCT_YEARLY = "proxy-yearly"
 
@@ -86,6 +87,10 @@ object InAppBillingHandler {
     @Suppress("UNUSED_PARAMETER")
     fun fetchPurchases(productType: List<String>) { /* no-op */ }
 
+    /** Returns false: F-Droid build has no billing client to await startup fetches. */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun awaitInitialPurchaseFetch(timeoutMs: Long = 5_000L): Boolean = false
+
     /** Returns false: F-Droid build has no billing client to refresh purchases from. */
     @Suppress("UNUSED_PARAMETER")
     suspend fun refreshPurchasesAwait(productType: List<String>, timeoutMs: Long = 45_000): Boolean = false
@@ -94,6 +99,9 @@ object InAppBillingHandler {
     fun fetchAllPurchases() { /* no-op */ }
 
     suspend fun getObfuscatedDeviceId(): String = ""
+
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun getStoredDeviceIdForCid(accountId: String?): String = ""
 
     /** Stub: no billing server in this build; a did can never be linked to a cid. */
     @Suppress("UNUSED_PARAMETER")
@@ -166,6 +174,34 @@ object InAppBillingHandler {
         deviceId: String
     ) { /* no-op */ }
 
+    /** No-op: F-Droid build has no billing server to return 409 conflicts. */
+    @Suppress("UNUSED_PARAMETER")
+    internal suspend fun handleConflict409(
+        operation: ServerApiError.Operation,
+        accountId: String,
+        deviceId: String,
+        purchaseToken: String,
+        sku: String,
+        serverMsg: String?
+    ): Pair<Boolean, String> = Pair(false, "Not supported in this build")
+
+    /** Returns null: F-Droid build has no Play subscriptions. */
+    fun getLatestPlayActiveSubscription(): PlayActiveSubscriptionSnapshot? = null
+
+    /** Returns null: F-Droid build has no Play BillingClient to query. */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun queryPlayActiveSubscription(timeoutMs: Long = 5_000L): PlayActiveSubscriptionSnapshot? = null
+
+    /** Returns null: F-Droid build has no Play BillingClient to query. */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun queryPlayActivePurchase(timeoutMs: Long = 5_000L): PlayActiveSubscriptionSnapshot? = null
+
+    /** No-op: F-Droid build stores no billing identity to rebind. */
+    internal suspend fun rebindDidForCid(
+        @Suppress("UNUSED_PARAMETER") cid: String,
+        @Suppress("UNUSED_PARAMETER") caller: String
+    ): String? = null
+
     /** No-op: F-Droid build stores no billing identity to reset. */
     suspend fun resetIdentityForRebind(@Suppress("UNUSED_PARAMETER") entitlementCid: String): Boolean =
         false
@@ -176,6 +212,14 @@ object InAppBillingHandler {
     /** No-op: F-Droid build has no billing server to resolve DIDs against. */
     @Suppress("UNUSED_PARAMETER")
     fun postDeviceNotRegisteredError(entitlementCid: String, didErrorCode: Int) { /* no-op */ }
+
+    /** Returns null always: F-Droid build has no billing server to resolve DIDs against. */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun resolveDidForServerCalls(
+        cid: String,
+        caller: String,
+        surfacing: Boolean
+    ): String? = null
 
     /** Returns the unchanged [purchase]: F-Droid build has no server entitlements. */
     @Suppress("UNUSED_PARAMETER")
@@ -191,9 +235,13 @@ object InAppBillingHandler {
 
     /** Returns an empty byte array: F-Droid build has no test purchase payload. */
     fun getTestPurchasePayloadBytes(): ByteArray = ByteArray(0)
+
+    /** No-op: F-Droid build has no active pre-flight purchase launch. */
+    fun isPreFlightPurchaseLaunchActive(): Boolean = false
+
+    /** No-op: F-Droid build has no Play purchase state to reconcile. */
+    suspend fun reconcileStalePurchaseInitiated(): Boolean = false
 }
-
-
 
 
 

@@ -22,8 +22,10 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Process
 import android.os.SystemClock.elapsedRealtime
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.celzero.bravedns.R
@@ -38,9 +40,6 @@ import com.celzero.bravedns.net.manager.ConnectionTracer
 import com.celzero.bravedns.receiver.NotificationActionReceiver
 import com.celzero.bravedns.rpnproxy.RpnProxyManager
 import com.celzero.bravedns.service.FirewallManager.NOTIF_CHANNEL_ID_FIREWALL_ALERTS
-import com.celzero.bravedns.service.LogActivityAggregator
-import com.celzero.bravedns.service.LogActivityEvent
-import com.celzero.bravedns.service.LogActivitySource
 import com.celzero.bravedns.service.ProxyManager.ID_WG_BASE
 import com.celzero.bravedns.service.ProxyManager.isNotLocalAndRpnProxy
 import com.celzero.bravedns.util.AndroidUidConfig
@@ -56,6 +55,9 @@ import com.celzero.bravedns.util.Utilities.isAtleastO
 import com.celzero.bravedns.util.Utilities.isAtleastQ
 import com.celzero.bravedns.util.Utilities.isPlayStoreFlavour
 import com.celzero.bravedns.util.Utilities.isUnspecifiedIp
+import com.celzero.bravedns.util.notifySafely
+import com.celzero.bravedns.util.safeActiveNetwork
+import com.celzero.bravedns.util.safeGetNetworkCapabilities
 import com.celzero.firestack.backend.Backend
 import com.celzero.firestack.intra.FlowSummary
 import com.celzero.firestack.intra.Mark
@@ -65,6 +67,7 @@ import com.google.common.cache.CacheBuilder
 import com.google.common.cache.RemovalCause
 import com.google.common.cache.RemovalNotification
 import inet.ipaddr.HostName
+import inet.ipaddr.IPAddressString
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -90,7 +93,7 @@ object TunFlowManager : KoinComponent {
         val keyguardManager: KeyguardManager?,
         val vpnAdapter: GoVpnAdapter?,
         val connTracer: ConnectionTracer,
-        val prevDns: MutableSet<InetAddress>,
+        val prevDns: Set<InetAddress>,
         val isPrimaryUser: Boolean,
         val context: Context,
         val notificationManager: NotificationManager,
@@ -105,6 +108,8 @@ object TunFlowManager : KoinComponent {
         val isIfaceMetered: (String) -> Boolean,
         val isActiveIfaceCellular: () -> Boolean,
         val isActiveIfaceMetered: () -> Boolean,
+        val observedNetworks: List<ConnectionMonitor.NetworkProperties> = emptyList(),
+        val recentlyLostHandles: Set<Long> = emptySet(),
     )
 
     // IPv4 VPN constants
@@ -132,6 +137,13 @@ object TunFlowManager : KoinComponent {
 
     // Internal state previously in BraveVPNService
     private val rethinkUid: Int = Process.myUid()
+
+    @Volatile
+    private var markFactory: () -> Mark = ::Mark
+
+    fun setMarkFactoryForTest(factory: () -> Mark) {
+        markFactory = factory
+    }
     private var lastRethinkBlockReason: Int = -1
     private var lastRxTrafficTime: Long = elapsedRealtime()
 
@@ -191,25 +203,8 @@ object TunFlowManager : KoinComponent {
         }
 
         if (s.id.isEmpty()) { // this should not happen, but just in case
-            // in case of empty connId, insert a new entry
-            val cid = "debug-" + Utilities.getRandomString(8)
-            val uid = FirewallManager.appId(s.uid.toInt(), ctx.isPrimaryUser)
-            val cm = createConnTrackerMetaData(
-                uid,
-                uid,
-                s.target,
-                0,
-                s.target,
-                0,
-                0,
-                proxyDetails = s.pid,
-                "",
-                s.target,
-                cid,
-                ConnectionTracker.ConnType.UNMETERED,
-            )
-            aggregateConnActivity(cm)
-            netLogTracker.writeIpLog(cm)
+            // conn-id comes from go; a kotlin-generated one can't be correlated, so drop
+            Logger.e(LOG_TAG_VPN, "onSocketClosed: empty connId in summary: $s")
             return
         }
 
@@ -303,12 +298,13 @@ object TunFlowManager : KoinComponent {
         ctx: FlowContext,
         protocol: Int,
         uid: Int,
+        cid: String,
         src: String?,
         dst: String?
     ): PreMark {
         val srcIpPort = parseIpAndPort(src)
         val dstIpPort = parseIpAndPort(dst)
-        Logger.d(LOG_TAG_VPN, "preflow: init, uid: $uid, rcvd: $src & $dst, parsed: $srcIpPort & $dstIpPort")
+        Logger.d(LOG_TAG_VPN, "preflow: init, cid: $cid, uid: $uid, rcvd: $src & $dst, parsed: $srcIpPort & $dstIpPort")
         var newUid = if (uid == INVALID_UID) { // fetch uid only if it is invalid
             getUid(
                 ctx,
@@ -317,19 +313,20 @@ object TunFlowManager : KoinComponent {
                 srcIpPort.first,
                 srcIpPort.second,
                 dstIpPort.first,
-                dstIpPort.second
+                dstIpPort.second,
+                cid
             )
         } else {
             uid
         }
         // fixme: see flow()
         newUid = FirewallManager.appId(newUid, ctx.isPrimaryUser)
-        Logger.d(LOG_TAG_VPN, "preflow: $newUid, $srcIpPort, $dstIpPort")
+        Logger.d(LOG_TAG_VPN, "preflow: cid: $cid, uid: $newUid, $srcIpPort, $dstIpPort")
 
         val p = PreMark()
         p.uid = newUid.toString()
         p.isUidSelf = newUid == rethinkUid
-        Logger.i(LOG_TAG_VPN, "preflow: returning uid: ${p.uid} for src: $srcIpPort, dst: $dstIpPort, isRethink? ${p.isUidSelf}")
+        Logger.i(LOG_TAG_VPN, "preflow: returning cid: $cid, uid: ${p.uid} for src: $srcIpPort, dst: $dstIpPort, isRethink? ${p.isUidSelf}")
         return p
     }
 
@@ -337,6 +334,7 @@ object TunFlowManager : KoinComponent {
         ctx: FlowContext,
         protocol: Int,
         _uid: Int,
+        cid: String,
         src: String?,
         dst: String?,
         realIps: String?,
@@ -345,7 +343,10 @@ object TunFlowManager : KoinComponent {
         blocklists: String?,
         isAlg: Boolean
     ): Mark {
-        logd("flow: $_uid, $src, $dst, $realIps, $d, $probableDomains, $blocklists, $isAlg")
+        logd("flow: cid: $cid, $_uid, $src, $dst, $realIps, $d, $probableDomains, $blocklists, $isAlg")
+        if (cid.isEmpty()) {
+            Logger.e(LOG_TAG_VPN, "flow: empty cid received from go, src: $src, dst: $dst")
+        }
         ctx.onVpnLockdownStateChanged()
 
         val srcIpPort = parseIpAndPort(src)
@@ -375,7 +376,8 @@ object TunFlowManager : KoinComponent {
             srcIp,
             srcPort,
             dstIp,
-            dstPort
+            dstPort,
+            cid
         )
         // fixme: decide a behaviour on what uid to use when the firewall rules are
         // handled, either to let user to apply same firewall rules for same app in main user and
@@ -384,10 +386,7 @@ object TunFlowManager : KoinComponent {
         // which can trigger in bypass-dns rule
         uid = FirewallManager.appId(uid, ctx.isPrimaryUser)
         val userId = FirewallManager.userId(uid)
-
-        // generates a random 6-byte value, converts it to hexadecimal, and then
-        // provides the hexadecimal value as a string for connId
-        val connId = Utilities.getRandomString(8)
+        val connId = cid
 
         // TODO: handle multiple domains, for now, use the first domain
         var domains = d?.split(",") ?: emptyList()
@@ -431,7 +430,7 @@ object TunFlowManager : KoinComponent {
 
         // always block, since the vpn tunnel doesn't serve dns-over-tls
         if (trapVpnPrivateDns) {
-            logd("flow: trap vpn private dns ($dstIp), returning Ipn.Block, $uid, $domains")
+            logd("flow: trap vpn private dns ($dstIp), returning Ipn.Block, $connId, $uid, $domains")
             cm.isBlocked = true
             cm.blockedByRule = FirewallRuleset.RULE14.id
             return persistAndConstructFlowResponse(ctx, cm, Backend.Block, connId, uid)
@@ -479,7 +478,7 @@ object TunFlowManager : KoinComponent {
                         Backend.Exit
                     }
                 }
-            logd("flow: return $proxy for $uid, $srcIp, $srcPort, $realDestIp, $dstPort, $domains, $probableDomains")
+            logd("flow: return $proxy for $connId, $uid, $srcIp, $srcPort, $realDestIp, $dstPort, $domains, $probableDomains")
             return persistAndConstructFlowResponse(ctx, cm, proxy, connId, uid)
         }
 
@@ -520,6 +519,7 @@ object TunFlowManager : KoinComponent {
         ctx: FlowContext,
         protocol: Int,
         recvdUid: Int,
+        cid: String,
         src: String?,
         dst: String?
     ): Mark {
@@ -539,15 +539,19 @@ object TunFlowManager : KoinComponent {
             srcIp,
             srcPort,
             dstIp,
-            dstPort
+            dstPort,
+            cid
         )
         // fixme: see flow()
         uid = FirewallManager.appId(uid, ctx.isPrimaryUser)
         val userId = FirewallManager.userId(uid)
 
-        logd("inflow: $uid($recvdUid), $srcIp, $srcPort, $dstIp, $dstPort")
+        logd("inflow: cid: $cid, $uid($recvdUid), $srcIp, $srcPort, $dstIp, $dstPort")
+        if (cid.isEmpty()) {
+            Logger.e(LOG_TAG_VPN, "inflow: empty cid received from go, src: $src, dst: $dst")
+        }
 
-        val connId = Utilities.getRandomString(8)
+        val connId = cid
 
         val connType =
             if (isConnectionMetered(ctx, dstIp)) {
@@ -622,7 +626,7 @@ object TunFlowManager : KoinComponent {
             netLogTracker.writeIpLog(cm)
         }
 
-        logd("flow/postFlow, write conn in db: $mark")
+        logd("flow/postFlow, cid: ${mark.cid}, write conn in db: $mark")
     }
 
     suspend fun hasCid(ctx: FlowContext, connId: String, uid: Int): Boolean {
@@ -748,7 +752,7 @@ object TunFlowManager : KoinComponent {
      * Returns an empty host and `0` for null or blank input. If no valid port is
      * present, the returned port is `0`.
      */
-    private fun parseIpAndPort(endpoint: String?): Pair<String, Int> {
+    internal fun parseIpAndPort(endpoint: String?): Pair<String, Int> {
         if (endpoint.isNullOrBlank()) return "" to 0
 
         val trimmed = endpoint.trim()
@@ -802,7 +806,8 @@ object TunFlowManager : KoinComponent {
         srcIp: String,
         srcPort: Int,
         dstIp: String,
-        dstPort: Int
+        dstPort: Int,
+        cid: String
     ): Int {
         val res = if (recdUid != INVALID_UID) {
             recdUid
@@ -813,7 +818,7 @@ object TunFlowManager : KoinComponent {
                 recdUid // uid must have been retrieved from procfs by the caller
             }
         }
-        Logger.vv(LOG_TAG_VPN, "getUid: recdUid: $recdUid, protocol: $protocol, srcIp: $srcIp, srcPort: $srcPort, dstIp: $dstIp, dstPort: $dstPort, result: $res")
+        Logger.vv(LOG_TAG_VPN, "getUid: cid: $cid, recdUid: $recdUid, protocol: $protocol, srcIp: $srcIp, srcPort: $srcPort, dstIp: $dstIp, dstPort: $dstPort, result: $res")
         return res
     }
 
@@ -825,59 +830,39 @@ object TunFlowManager : KoinComponent {
         return KnownPorts.isDoT(port)
     }
 
-    private fun isVpnDns(ip: String): Boolean {
+    private fun canonicalizeDnsIp(raw: String): String {
+        val clean = raw.split("/").firstOrNull()?.trim().orEmpty()
+        if (clean.isEmpty()) return ""
+        val host = HostName(clean)
+        return host.asAddress()?.toCanonicalString() ?: host.toString()
+    }
+
+    @VisibleForTesting
+    internal fun isVpnDns(ip: String): Boolean {
+        val normalizedIp = canonicalizeDnsIp(ip)
+        if (normalizedIp.isEmpty()) return false
         val isCustomLanIp = persistentState.customLanIpMode
         if (isCustomLanIp) {
-            val customDnsIp4 = persistentState.customLanDnsIpv4
-            val customDnsIp6 = persistentState.customLanDnsIpv6
-            val ipv4Parts = customDnsIp4.split("/").firstOrNull() ?: ""
-            val ipv6Parts = customDnsIp6.split("/").firstOrNull() ?: ""
-            val ipv4 = HostName(ipv4Parts).toString()
-            val ipv6 = HostName(ipv6Parts).toString()
+            val ipv4 = canonicalizeDnsIp(persistentState.customLanDnsIpv4)
+            val ipv6 = canonicalizeDnsIp(persistentState.customLanDnsIpv6)
+            val matchesV4 = ipv4.isNotEmpty() && normalizedIp == ipv4
+            val matchesV6 = ipv6.isNotEmpty() && normalizedIp == ipv6
             return when (persistentState.internetProtocolType) {
-                InternetProtocol.IPv4.id -> {
-                    ip == ipv4
-                }
-
-                InternetProtocol.IPv6.id -> {
-                    false
-                }
-
-                InternetProtocol.IPv46.id -> {
-                    ip == ipv4 || ip == ipv6
-                }
-
-                InternetProtocol.ALWAYSv46.id -> {
-                    ip == ipv4 || ip == ipv6
-                }
-
-                else -> {
-                    ip == ipv4
-                }
+                InternetProtocol.IPv4.id -> matchesV4
+                InternetProtocol.IPv6.id -> matchesV6
+                InternetProtocol.IPv46.id -> matchesV4 || matchesV6
+                InternetProtocol.ALWAYSv46.id -> matchesV4 || matchesV6
+                else -> matchesV4
             }
         } else {
-            val fakeDnsIpv4: String = LanIp.DNS.make(IPV4_TEMPLATE)
-            val fakeDnsIpv6: String = LanIp.DNS.make(IPV6_TEMPLATE)
+            val fakeDnsIpv4 = canonicalizeDnsIp(LanIp.DNS.make(IPV4_TEMPLATE))
+            val fakeDnsIpv6 = canonicalizeDnsIp(LanIp.DNS.make(IPV6_TEMPLATE))
             return when (persistentState.internetProtocolType) {
-                InternetProtocol.IPv4.id -> {
-                    ip == fakeDnsIpv4
-                }
-
-                InternetProtocol.IPv6.id -> {
-                    ip == fakeDnsIpv6
-                }
-
-                InternetProtocol.IPv46.id -> {
-                    ip == fakeDnsIpv4 || ip == fakeDnsIpv6
-                }
-
-                InternetProtocol.ALWAYSv46.id -> {
-                    ip == fakeDnsIpv4 || ip == fakeDnsIpv6
-                }
-
-                else -> {
-                    ip == fakeDnsIpv4
-                }
+                InternetProtocol.IPv4.id -> normalizedIp == fakeDnsIpv4
+                InternetProtocol.IPv6.id -> normalizedIp == fakeDnsIpv6
+                InternetProtocol.IPv46.id -> normalizedIp == fakeDnsIpv4 || normalizedIp == fakeDnsIpv6
+                InternetProtocol.ALWAYSv46.id -> normalizedIp == fakeDnsIpv4 || normalizedIp == fakeDnsIpv6
+                else -> normalizedIp == fakeDnsIpv4
             }
         }
     }
@@ -1037,7 +1022,7 @@ object TunFlowManager : KoinComponent {
     ): Mark {
 
         if (forUpstreamAnswer) {
-            val mark = Mark()
+            val mark = markFactory()
             mark.pidcsv = proxyIds
             mark.cid = connId
             mark.uid = uid.toString()
@@ -1077,7 +1062,7 @@ object TunFlowManager : KoinComponent {
             logd("flow/inflow: connTracker: $cm, isRethink? ${cm.uid == rethinkUid}")
         }
 
-        val mark = Mark()
+        val mark = markFactory()
 
         mark.pidcsv = proxyIds
         mark.cid = connId
@@ -1146,23 +1131,6 @@ object TunFlowManager : KoinComponent {
 
         val connId = connTracker.connId
         val uid = connTracker.uid
-        // add baseOrAutoOrExit in the end of the list if needed (not true for lockdown)
-        val ssid = ctx.underlyingNetworks?.activeSsid ?: ctx.underlyingNetworks?.ipv4Net?.firstOrNull { it.ssid != null }?.ssid ?: ctx.underlyingNetworks?.ipv6Net?.firstOrNull { it.ssid != null }?.ssid ?: ""
-        val usesMobileNw = ctx.isIfaceCellular(connTracker.destIP)
-
-        val rpnIds = if (RpnProxyManager.isRpnActive()) {
-            RpnProxyManager.getAllPossibleConfigIdsForApp(
-                uid,
-                connTracker.destIP,
-                connTracker.destPort,
-                connTracker.query.orEmpty(),
-                usesMobileNw,
-                ssid
-            )
-        } else {
-            emptyList()
-        }
-        logd("flow/upstream: rpn-active? ${RpnProxyManager.isRpnActive()}, rpn-ids: $rpnIds for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
 
         if (connTracker.uid == rethinkUid && !rinr) {
             // baseOrAutoOrExit is expected to be Auto/Exit
@@ -1188,184 +1156,297 @@ object TunFlowManager : KoinComponent {
             return persistAndConstructFlowResponse(ctx, connTracker, baseOrAutoOrExit, connId, uid, forUpstreamAnswer)
         }
 
-        val defProxy = if (rpnIds.isNotEmpty() || isGlobalLockdown) "" else baseOrAutoOrExit
-        val wgs = WireguardManager.getAllPossibleConfigIdsForApp(uid, connTracker.destIP, connTracker.destPort, connTracker.query.orEmpty(), usesMobileNw, ssid, defProxy)
-        if (wgs.isNotEmpty() && wgs.first() != baseOrAutoOrExit) {
-            // canRoute may fail for all configs.
-            // if that happens:
-            //   - traffic is sent to baseOrExit if available,
-            //   - in lockdown mode, traffic is blocked if not active, apply rule#17
-            // the above comment is not true now as the checks for canRoute is happening in
-            // go, see if this is needed for the global proxy lockdown else remove the below check
-            // wg manager returns Backend.Block when an app-specific lockdown config exists
-            // but is not usable on the current network; such traffic must be blocked
-            // (rule#17) and not returned as a normal proxy list
-            if (wgs.contains(Backend.Block)) {
-                connTracker.isBlocked = true
-                connTracker.blockedByRule = FirewallRuleset.RULE17.id
-                logd("flow/upstream: wg lockdown not eligible, block $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-                return persistAndConstructFlowResponse(ctx, connTracker, Backend.Block, connId, uid, forUpstreamAnswer)
-            }
-
-            val ids = (rpnIds + wgs).joinToString(",")
-
-            logd("flow/upstream: returning $ids for connId: $connId, uid: $uid, ${connTracker.query}, ${connTracker.destIP}")
-            return persistAndConstructFlowResponse(ctx, connTracker, ids, connId, uid, forUpstreamAnswer)
-        } else {
-            Logger.vv(LOG_TAG_VPN, "flow/upstream: no wg proxy, fall-through $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-        }
-
-        // carry out this check after wireguard, because wireguard has catchAll and lockdown.
-        // if no proxy or dns proxy is enabled, return baseOrAutoOrExit
-        Logger.vv(LOG_TAG_VPN, "flow/upstream proxy-enabled? ${appConfig.isProxyEnabled()}, dns-proxy active? ${appConfig.isDnsProxyActive()}, rpn empty? ${rpnIds.isEmpty()} for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-        if (!appConfig.isProxyEnabled() && !appConfig.isDnsProxyActive() && rpnIds.isEmpty()) {
-            if (isGlobalLockdown) {
-                Logger.vv(LOG_TAG_VPN, "flow/upstream: global lockdown is active(no proxy/dnsproxy), block the traffic for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-                connTracker.isBlocked = true
-                connTracker.blockedByRule = FirewallRuleset.RULE17.id
-                return persistAndConstructFlowResponse(ctx, connTracker, Backend.Block, connId, uid, forUpstreamAnswer)
-            } else {
-                logd("flow/upstream: no proxy/dnsproxy enabled, returning Ipn.Base, $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-                return persistAndConstructFlowResponse(ctx, connTracker, baseOrAutoOrExit, connId, uid, forUpstreamAnswer)
-            }
-        }
-
-        if (appConfig.isOrbotProxyEnabled()) {
-            val endpoint = appConfig.getConnectedOrbotProxy()
-            val packageName = FirewallManager.getPackageNameByUid(uid)
-            if (endpoint?.proxyAppName == packageName) {
-                logd("flow/upstream: orbot $splAppProxy for $packageName, $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-                if (splAppProxy == Backend.Block) {
-                    connTracker.isBlocked = true
-                    connTracker.blockedByRule = FirewallRuleset.RULE17.id
-                }
-                return persistAndConstructFlowResponse(ctx, connTracker, splAppProxy, connId, uid, forUpstreamAnswer)
-            }
-
-            val activeIds = ProxyManager.getProxyIdForApp(uid)
-            Logger.vv(LOG_TAG_VPN, "flow/upstream: rcvd proxy details for $packageName $$connId, $uid, ${connTracker.query}, ${connTracker.destIP}, pids: $activeIds")
-            if (!activeIds.contains(ProxyManager.ID_ORBOT_BASE)) {
-                Logger.e(LOG_TAG_VPN, "flow/upstream: orbot proxy is enabled but app is not included $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-                // pass-through
-            } else {
-                val pids = if (rpnIds.isNotEmpty()) {
-                    rpnIds.plus(ProxyManager.ID_ORBOT_BASE).joinToString(",")
+        val curnet = ctx.underlyingNetworks
+        val useActive = curnet == null || curnet.useActive
+        val observed = ctx.observedNetworks
+        val recentlyLost = ctx.recentlyLostHandles
+        val activeNet = ctx.connectivityManager.safeActiveNetwork()
+        val activeCaps = activeNet?.let { ctx.connectivityManager.safeGetNetworkCapabilities(it) }
+        val flowNetworkState =
+            if (!useActive || isLockdown(ctx)) {
+                val hasUntrackedObserved =
+                    curnet != null &&
+                        observed.any { obs ->
+                            curnet.ipv4Net.none { Utilities.isNetworkSame(it.network, obs.network) } &&
+                                curnet.ipv6Net.none { Utilities.isNetworkSame(it.network, obs.network) }
+                        }
+                val v4Primary = curnet?.ipv4Net?.firstOrNull { it.network.networkHandle !in recentlyLost }
+                val v6Primary = curnet?.ipv6Net?.firstOrNull { it.network.networkHandle !in recentlyLost }
+                val dest = IPAddressString(connTracker.destIP)
+                val familyPrimary =
+                    if (!dest.isEmpty && (dest.isZero || dest.isIPv6)) {
+                        v6Primary ?: v4Primary
+                    } else {
+                        v4Primary ?: v6Primary
+                    }
+                if (curnet != null && familyPrimary != null && !hasUntrackedObserved) {
+                    val refreshedSsid =
+                        observed
+                            .firstOrNull { Utilities.isNetworkSame(it.network, familyPrimary.network) }
+                            ?.ssid
+                            ?: familyPrimary.ssid
+                    val mobile =
+                        familyPrimary.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    val wifi =
+                        !mobile &&
+                            familyPrimary.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    val resolvedSsid =
+                        if (wifi) {
+                            (refreshedSsid ?: curnet.activeSsid).orEmpty()
+                        } else {
+                            ""
+                        }
+                    BraveVPNService.Companion.ProxyNetworkState(
+                        isMobileActive = mobile,
+                        isWifiActive = wifi,
+                        ssid = resolvedSsid,
+                        hasActiveNetwork = true
+                    )
                 } else {
-                    ProxyManager.ID_ORBOT_BASE
+                    val resolved =
+                        BraveVPNService.resolveProxyNetworkState(
+                            networks = curnet,
+                            activeNetwork = activeNet,
+                            activeCapabilities = activeCaps,
+                            observedNetworks = observed,
+                            useMultipleNetworks = !useActive,
+                            recentlyLostHandles = recentlyLost,
+                            preferObserverFallback = true
+                        )
+                    if (curnet == null && !resolved.hasActiveNetwork) {
+                        val mobile = ctx.isIfaceCellular(connTracker.destIP)
+                        BraveVPNService.Companion.ProxyNetworkState(
+                            isMobileActive = mobile,
+                            isWifiActive = !mobile,
+                            ssid = "",
+                            hasActiveNetwork = true
+                        )
+                    } else {
+                        resolved
+                    }
                 }
-                logd("flow/upstream: orbot proxy for $uid, $connId, ${connTracker.query}, ${connTracker.destIP}, returning $pids")
-                return persistAndConstructFlowResponse(
-                    ctx,
-                    connTracker,
-                    pids,
-                    connId,
-                    uid,
-                    forUpstreamAnswer
-                )
-            }
-        }
-
-        // chose socks5 proxy over http proxy
-        if (appConfig.isCustomSocks5Enabled()) {
-            val endpoint = appConfig.getSocks5ProxyDetails()
-            if (endpoint == null) {
-                Logger.e(LOG_TAG_VPN, "flow/upstream: socks5 proxy enabled but endpoint is null $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-            }
-            val packageName = FirewallManager.getPackageNameByUid(uid)
-            if (endpoint == null) {
-                Logger.e(LOG_TAG_VPN, "flow/upstream: socks5 proxy enabled but endpoint is null $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-            }
-            logd("flow/upstream: socks5 proxy is enabled, src: $packageName, ${endpoint?.proxyAppName}, $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-            // do not block the app if the app is set to forward the traffic via socks5 proxy
-            if (endpoint?.proxyAppName == packageName) {
-                if (splAppProxy == Backend.Block) {
-                    connTracker.isBlocked = true
-                    connTracker.blockedByRule = FirewallRuleset.RULE17.id
-                }
-                logd("flow/upstream: socks5 $splAppProxy for $packageName, $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-                return persistAndConstructFlowResponse(ctx, connTracker, splAppProxy, connId, uid, forUpstreamAnswer)
-            }
-
-            val pids = if (rpnIds.isNotEmpty()) {
-                rpnIds.plus(ProxyManager.ID_S5_BASE).joinToString(",")
             } else {
-                ProxyManager.ID_S5_BASE
+                val resolved =
+                    BraveVPNService.resolveProxyNetworkState(
+                        networks = curnet,
+                        activeNetwork = activeNet,
+                        activeCapabilities = activeCaps,
+                        observedNetworks = observed,
+                        useMultipleNetworks = false,
+                        recentlyLostHandles = recentlyLost,
+                        preferObserverFallback = true
+                    )
+                if (curnet == null && !resolved.hasActiveNetwork) {
+                    val mobile = ctx.isActiveIfaceCellular()
+                    BraveVPNService.Companion.ProxyNetworkState(
+                        isMobileActive = mobile,
+                        isWifiActive = !mobile,
+                        ssid = "",
+                        hasActiveNetwork = true
+                    )
+                } else {
+                    resolved
+                }
             }
-            logd("flow/upstream: socks5 proxy for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}, returning $pids")
-            return persistAndConstructFlowResponse(
-                ctx,
-                connTracker,
-                pids,
-                connId,
+        val usesMobileNw = flowNetworkState.isMobileActive
+        val isWifiActive = flowNetworkState.isWifiActive
+        val hasActiveNetwork = flowNetworkState.hasActiveNetwork
+        val ssid = flowNetworkState.ssid
+
+        val packageName = FirewallManager.getPackageNameByUid(uid)
+        val appMappedPids = ProxyManager.getProxyIdsForApp(uid)
+
+        val s5Enabled = appConfig.isCustomSocks5Enabled()
+        val httpEnabled = appConfig.isCustomHttpProxyEnabled()
+        val orbotEnabled = appConfig.isOrbotProxyEnabled()
+        val dnsProxyActive = appConfig.isDnsProxyActive()
+
+        val s5Endpoint = if (s5Enabled) {
+            appConfig.getSocks5ProxyDetails().also {
+                if (it == null) Logger.e(LOG_TAG_VPN, "flow/upstream: socks5 proxy is enabled but endpoint is null")
+            }
+        } else null
+        val httpEndpoint = if (httpEnabled) {
+            appConfig.getHttpProxyDetails().also {
+                if (it == null) Logger.e(LOG_TAG_VPN, "flow/upstream: http proxy is enabled but endpoint is null")
+            }
+        } else null
+
+        val s5Fwdr = s5Endpoint?.proxyAppName
+        val httpFwdr = httpEndpoint?.proxyAppName
+        val activeS5Pid = s5Endpoint?.id?.takeIf { it > 0 }?.let { ProxyManager.s5ProxyId(it) }
+        val activeHttpPid = httpEndpoint?.id?.takeIf { it > 0 }?.let { ProxyManager.httpProxyId(it) }
+        val dnsProxyFwdr =
+            if (dnsProxyActive) appConfig.getSelectedDnsProxyDetails()?.proxyAppName else null
+
+        // the app forwarding to the socks5/http/orbot/dns proxy must not be looped back into it
+        val isS5Forwarder = !packageName.isNullOrEmpty() && s5Fwdr == packageName
+        val isHttpForwarder = !packageName.isNullOrEmpty() && httpFwdr == packageName
+        val isOrbotForwarder =
+            orbotEnabled &&
+                !packageName.isNullOrEmpty() &&
+                (packageName == com.celzero.bravedns.util.OrbotHelper.ORBOT_PACKAGE_NAME ||
+                    appConfig.getConnectedOrbotProxy()?.proxyAppName == packageName)
+        val isDnsProxyForwarder = !packageName.isNullOrEmpty() && dnsProxyFwdr == packageName
+        val isAnyForwarderApp =
+            isS5Forwarder || isHttpForwarder || isOrbotForwarder || isDnsProxyForwarder
+
+        val rpnIds = if (RpnProxyManager.isRpnActive()) {
+            RpnProxyManager.getAllPossibleConfigIdsForApp(
                 uid,
-                forUpstreamAnswer
+                connTracker.destIP,
+                connTracker.destPort,
+                connTracker.query.orEmpty(),
+                usesMobileNw,
+                ssid,
+                isWifiActive = isWifiActive,
+                hasActiveNetwork = hasActiveNetwork
             )
+        } else {
+            emptyList()
         }
+        logd("flow/upstream: rpn-active? ${RpnProxyManager.isRpnActive()}, rpn-ids: $rpnIds for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
 
-        if (appConfig.isCustomHttpProxyEnabled()) {
-            val endpoint = appConfig.getHttpProxyDetails()
-            if (endpoint == null) {
-                Logger.e(LOG_TAG_VPN, "flow/upstream: http proxy enabled but endpoint is null for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
-            }
-            val packageName = FirewallManager.getPackageNameByUid(uid)
-            // do not block the app if the app is set to forward the traffic via http proxy
-            if (endpoint?.proxyAppName == packageName) {
-                if (splAppProxy == Backend.Block) {
-                    connTracker.isBlocked = true
-                    connTracker.blockedByRule = FirewallRuleset.RULE17.id
-                }
-                logd("flow/upstream: http $splAppProxy for $packageName, $connId, $uid, ${connTracker.query}, ${connTracker.destIP}, global lockdown? $isGlobalLockdown, returning $splAppProxy")
-                return persistAndConstructFlowResponse(ctx, connTracker, splAppProxy, connId, uid, forUpstreamAnswer)
-            }
-            val pids = if (rpnIds.isNotEmpty()) {
-                rpnIds.plus(ProxyManager.ID_HTTP_BASE).joinToString(",")
-            } else {
-                ProxyManager.ID_HTTP_BASE
-            }
-            logd("flow/upstream: http proxy for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}, returning $pids")
-            return persistAndConstructFlowResponse(
-                ctx,
-                connTracker,
-                pids,
-                connId,
+        // add baseOrAutoOrExit in the end of the list if needed (not true for lockdown)
+        val wgIds =
+            WireguardManager.getAllPossibleConfigIdsForApp(
                 uid,
-                forUpstreamAnswer
+                connTracker.destIP,
+                connTracker.destPort,
+                connTracker.query.orEmpty(),
+                usesMobileNw,
+                ssid,
+                "",
+                isWifiActive = isWifiActive,
+                hasActiveNetwork = hasActiveNetwork
             )
-        }
 
-        if (appConfig.isDnsProxyActive()) {
-            val endpoint = appConfig.getSelectedDnsProxyDetails()
-            val packageName = FirewallManager.getPackageNameByUid(uid)
-            // do not block the app if the app is set to forward the traffic via dns proxy
-            // unless global proxy is set
-            if (endpoint?.proxyAppName == packageName) {
-                if (splAppProxy == Backend.Block) {
-                    connTracker.isBlocked = true
-                    connTracker.blockedByRule = FirewallRuleset.RULE17.id
-                }
-                logd("flow/upstream: dns proxy enabled for $packageName, return $splAppProxy, $connId, $uid, ${connTracker.query}, ${connTracker.destIP}, global lockdown? $isGlobalLockdown, returning $splAppProxy")
-                return persistAndConstructFlowResponse(ctx, connTracker, splAppProxy, connId, uid, forUpstreamAnswer)
-            }
-        }
-
-        if (rpnIds.isNotEmpty()) {
-            val be = if (isGlobalLockdown) {
-                emptyList()
-            } else {
-                listOf(baseOrAutoOrExit)
-            }
-            val ids = (rpnIds + be).joinToString(",")
-            logd("flow/upstream: returning $ids for connId: $connId, uid: $uid, ${connTracker.query}, ${connTracker.destIP}, global lockdown? $isGlobalLockdown, returning $ids")
-            return persistAndConstructFlowResponse(ctx, connTracker, ids, connId, uid, forUpstreamAnswer)
-        }
-        if (isGlobalLockdown) {
-            Logger.vv(LOG_TAG_VPN, "flow/upstream: global lockdown is active, block the traffic for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}, returning ${Backend.Block}")
+        // canRoute may fail for all configs. if that happens:
+        // - traffic is sent to baseOrExit if available
+        // - in lockdown mode, traffic is blocked if not active, apply rule#17
+        // (checks for canRoute happen in go; wg/rpn manager returns Backend.Block when an
+        // app-specific lockdown config exists but is not usable on the current network;
+        // such traffic must be blocked with rule#17 and not returned as a normal proxy list)
+        if (
+            wgIds.contains(Backend.Block) ||
+                wgIds.contains(Backend.BlockAll) ||
+                rpnIds.contains(Backend.Block) ||
+                rpnIds.contains(Backend.BlockAll)
+        ) {
             connTracker.isBlocked = true
             connTracker.blockedByRule = FirewallRuleset.RULE17.id
+            logd("flow/upstream: lockdown config not eligible, block $connId, $uid, ${connTracker.query}, ${connTracker.destIP}")
             return persistAndConstructFlowResponse(ctx, connTracker, Backend.Block, connId, uid, forUpstreamAnswer)
         }
-        logd("flow/upstream: no proxies, $baseOrAutoOrExit, $connId, $uid, , ${connTracker.query}, ${connTracker.destIP}, returning $baseOrAutoOrExit")
-        return persistAndConstructFlowResponse(ctx, connTracker, baseOrAutoOrExit, connId, uid, forUpstreamAnswer)
+
+        val hasMappedAutoRpn =
+            appMappedPids.any { it.contains(RpnProxyManager.AUTO_SERVER_ID, ignoreCase = true) }
+        val autoWinId =
+            if (hasMappedAutoRpn && rpnIds.isNotEmpty()) VpnController.getWinByKey("")?.id()
+            else null
+        val (appRpnIds, catchAllRpnIds) =
+            rpnIds.partition { rid -> rid in appMappedPids || (autoWinId != null && rid == autoWinId) }
+
+        val (appWgIds, catchAllWgIds) =
+            if (WireguardManager.oneWireGuardEnabled()) {
+                emptyList<String>() to wgIds
+            } else {
+                wgIds.partition { it in appMappedPids }
+            }
+
+        // Tier 1: Explicit per-app proxy mappings across RPN, WireGuard, SOCKS5, Orbot, and HTTP
+        val tier1Ids = buildList {
+            addAll(appRpnIds)
+            addAll(appWgIds)
+            if (s5Enabled && !isS5Forwarder && ((activeS5Pid != null && activeS5Pid in appMappedPids) || ProxyManager.ID_S5_BASE in appMappedPids)) {
+                add(ProxyManager.ID_S5_BASE)
+            }
+            if (orbotEnabled && !isOrbotForwarder && ProxyManager.ID_ORBOT_BASE in appMappedPids) {
+                add(ProxyManager.ID_ORBOT_BASE)
+                if (AppConfig.ProxyType.of(appConfig.getOrbotProxyType()).isProxyTypeHttpSocks5()) {
+                    add(ProxyManager.ID_ORBOT_HTTP)
+                }
+            }
+            if (httpEnabled && !isHttpForwarder && ((activeHttpPid != null && activeHttpPid in appMappedPids) || ProxyManager.ID_HTTP_BASE in appMappedPids)) {
+                add(ProxyManager.ID_HTTP_BASE)
+            }
+        }.distinct()
+
+        // When an app-specific RPN or WireGuard lockdown config is mapped to this app, keep all
+        // explicit per-app proxies (Tier 1) assigned by the user, but omit catch-all/all-apps
+        // proxies (Tier 2) and omit Base/Exit fallback so traffic never leaks unproxied.
+        val appRpnLockdown = appRpnIds.isNotEmpty() && RpnProxyManager.isAnyProxyLockdown(appRpnIds)
+        val appWgLockdown = appWgIds.isNotEmpty() && WireguardManager.isAnyProxyLockdown(appWgIds)
+        if (appRpnLockdown || appWgLockdown) {
+            val ids = tier1Ids.joinToString(",")
+            logd("flow/upstream: app lockdown proxy for $connId, $uid => $ids")
+            return persistAndConstructFlowResponse(ctx, connTracker, ids, connId, uid, forUpstreamAnswer)
+        }
+
+        // Combine Tier 1 (explicit per-app mappings) + Tier 2 (all active catch-all / all-apps proxies)
+        val combined = buildList {
+            addAll(tier1Ids)
+
+            // Tier 2: Catch-all / All-apps proxies
+            addAll(catchAllRpnIds)
+            addAll(catchAllWgIds)
+            if (s5Enabled && appConfig.isCustomSocks5AllApps() && !isS5Forwarder) {
+                add(ProxyManager.ID_S5_BASE)
+            }
+            if (httpEnabled && appConfig.isCustomHttpAllApps() && !isHttpForwarder) {
+                add(ProxyManager.ID_HTTP_BASE)
+            }
+        }.distinct().toMutableList()
+
+        // carry out no-proxy / global-lockdown fallback after evaluating wireguard, rpn, and
+        // local proxies because wireguard and rpn have catchAll and lockdown
+        if (combined.isEmpty()) {
+            // do not block the app if the app is set to forward the traffic via socks5 / http /
+            // orbot / dns proxy unless global proxy lockdown is set
+            if (isAnyForwarderApp) {
+                if (splAppProxy == Backend.Block) {
+                    connTracker.isBlocked = true
+                    connTracker.blockedByRule = FirewallRuleset.RULE17.id
+                }
+                logd("flow/upstream: forwarder app $packageName, return $splAppProxy for $connId, $uid")
+                return persistAndConstructFlowResponse(ctx, connTracker, splAppProxy, connId, uid, forUpstreamAnswer)
+            }
+            if (isGlobalLockdown) {
+                Logger.vv(LOG_TAG_VPN, "flow/upstream: global lockdown is active, block the traffic for $connId, $uid, ${connTracker.query}, ${connTracker.destIP}, returning ${Backend.Block}")
+                connTracker.isBlocked = true
+                connTracker.blockedByRule = FirewallRuleset.RULE17.id
+                return persistAndConstructFlowResponse(ctx, connTracker, Backend.Block, connId, uid, forUpstreamAnswer)
+            }
+            logd("flow/upstream: no proxies, $baseOrAutoOrExit, $connId, $uid, ${connTracker.query}, ${connTracker.destIP}, returning $baseOrAutoOrExit")
+            return persistAndConstructFlowResponse(ctx, connTracker, baseOrAutoOrExit, connId, uid, forUpstreamAnswer)
+        }
+
+        val hasLocalNonSplit =
+            combined.any {
+                it == ProxyManager.ID_S5_BASE ||
+                    it == ProxyManager.ID_HTTP_BASE ||
+                    it == ProxyManager.ID_ORBOT_BASE ||
+                    it == ProxyManager.ID_ORBOT_HTTP
+            }
+        val oneWgId = WireguardManager.getOneWireGuardProxyId()
+        val hasNonSplitOneWg =
+            oneWgId != null &&
+                (ID_WG_BASE + oneWgId) in combined &&
+                !WireguardManager.isOneWgSplitProxy(oneWgId)
+        val anyLockdown =
+            isGlobalLockdown ||
+                WireguardManager.isAnyProxyLockdown(wgIds) ||
+                (rpnIds.isNotEmpty() && RpnProxyManager.isAnyProxyLockdown(rpnIds))
+
+        // add baseOrAutoOrExit in the end of the list if needed (not true for lockdown,
+        // local non-split proxies, or non-split one-wireguard)
+        if (!anyLockdown && !hasLocalNonSplit && !hasNonSplitOneWg && baseOrAutoOrExit.isNotEmpty() && baseOrAutoOrExit !in combined) {
+            combined.add(baseOrAutoOrExit)
+        }
+
+        val ids = combined.joinToString(",")
+        logd("flow/upstream: returning $ids for connId: $connId, uid: $uid, ${connTracker.query}, ${connTracker.destIP}")
+        return persistAndConstructFlowResponse(ctx, connTracker, ids, connId, uid, forUpstreamAnswer)
     }
 
     suspend fun isSpecialApp(uid: Int): Boolean {
@@ -1382,48 +1463,45 @@ object TunFlowManager : KoinComponent {
             return false
         }
 
+        val packageName = FirewallManager.getPackageNameByUid(uid)
+        if (packageName.isNullOrEmpty()) return false
+
+        // do not block the app if the app is set to forward the traffic via orbot proxy
         if (appConfig.isOrbotProxyEnabled()) {
-            val endpoint = appConfig.getConnectedOrbotProxy()
-            val packageName = FirewallManager.getPackageNameByUid(uid)
-            if (endpoint?.proxyAppName == packageName) {
+            if (packageName == com.celzero.bravedns.util.OrbotHelper.ORBOT_PACKAGE_NAME ||
+                appConfig.getConnectedOrbotProxy()?.proxyAppName == packageName
+            ) {
                 logd("flow/inflow: orbot enabled for $packageName, handling as spl app")
                 return true
             }
         }
 
+        // do not block the app if the app is set to forward the traffic via socks5 proxy
         if (appConfig.isCustomSocks5Enabled()) {
             val endpoint = appConfig.getSocks5ProxyDetails()
             if (endpoint == null) {
                 Logger.e(LOG_TAG_VPN, "flow: socks5 proxy enabled but endpoint is null")
-                return false
-            }
-            val packageName = FirewallManager.getPackageNameByUid(uid)
-            logd("flow/inflow: socks5 proxy is enabled, $packageName, ${endpoint?.proxyAppName}")
-            // do not block the app if the app is set to forward the traffic via socks5 proxy
-            if (endpoint?.proxyAppName == packageName) {
+            } else if (endpoint.proxyAppName == packageName) {
                 logd("flow/inflow: socks5 enabled for $packageName, handling as spl app")
                 return true
             }
         }
 
+        // do not block the app if the app is set to forward the traffic via http proxy
         if (appConfig.isCustomHttpProxyEnabled()) {
             val endpoint = appConfig.getHttpProxyDetails()
             if (endpoint == null) {
                 Logger.e(LOG_TAG_VPN, "flow: http proxy enabled but endpoint is null")
-            }
-            val packageName = FirewallManager.getPackageNameByUid(uid)
-            // do not block the app if the app is set to forward the traffic via http proxy
-            if (endpoint?.proxyAppName == packageName) {
+            } else if (endpoint.proxyAppName == packageName) {
                 logd("flow/inflow: http exit for $packageName, $uid")
                 return true
             }
         }
 
+        // do not block the app if the app is set to forward the traffic via dns proxy
         if (appConfig.isDnsProxyActive()) {
-            val endpoint = appConfig.getSelectedDnsProxyDetails() ?: return false
-            val packageName = FirewallManager.getPackageNameByUid(uid) ?: return false
-            // do not block the app if the app is set to forward the traffic via dns proxy
-            if (endpoint.proxyAppName == packageName) {
+            val endpoint = appConfig.getSelectedDnsProxyDetails()
+            if (endpoint?.proxyAppName == packageName) {
                 logd("flow/inflow: dns proxy enabled for $packageName, handling as spl app")
                 return true
             }
@@ -1462,7 +1540,7 @@ object TunFlowManager : KoinComponent {
             val pendingIntent =
                 Utilities.getActivityPendingIntent(
                     ctx.context,
-                    Intent(ctx.context, com.celzero.bravedns.ui.activity.AppLockActivity::class.java),
+                    Utilities.getMainActivityIntent(ctx.context),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                     mutable = false
                 )
@@ -1496,7 +1574,7 @@ object TunFlowManager : KoinComponent {
                 .setColor(ContextCompat.getColor(ctx.context, getAccentColor(persistentState.theme)))
                 .addAction(0, ctx.context.getString(R.string.rethink_block_notification_action_dismiss), actionIntent)
 
-            ctx.notificationManager.notify(NOTIF_CHANNEL_ID_FIREWALL_ALERTS, Constants.NOTIF_ID_RETHINK_BLOCK, builder.build())
+            ctx.notificationManager.notifySafely(NOTIF_CHANNEL_ID_FIREWALL_ALERTS, Constants.NOTIF_ID_RETHINK_BLOCK, builder.build())
         }
     }
 

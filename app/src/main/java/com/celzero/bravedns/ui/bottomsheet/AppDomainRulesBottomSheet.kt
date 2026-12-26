@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 package com.celzero.bravedns.ui.bottomsheet
+import com.celzero.bravedns.ui.compose.appdetails.*
+import com.celzero.bravedns.ui.compose.RethinkTheme
 
 import com.celzero.bravedns.util.Logger
 import com.celzero.bravedns.util.Logger.LOG_TAG_FIREWALL
@@ -33,13 +35,13 @@ import com.celzero.bravedns.database.EventSource
 import com.celzero.bravedns.database.EventType
 import com.celzero.bravedns.database.Severity
 import com.celzero.bravedns.database.WgConfigFilesImmutable
-import com.celzero.bravedns.databinding.BottomSheetAppConnectionsBinding
 import com.celzero.bravedns.service.DomainRulesManager
 import com.celzero.bravedns.service.EventLogger
 import com.celzero.bravedns.service.FirewallManager
 import com.celzero.bravedns.service.PersistentState
 import com.celzero.bravedns.service.WireguardManager
 import com.celzero.bravedns.util.Constants.Companion.INVALID_UID
+import com.celzero.bravedns.util.Constants.Companion.UID_EVERYBODY
 import com.celzero.bravedns.util.Themes
 import com.celzero.bravedns.util.Themes.Companion.getBottomSheetCurrentTheme
 import com.celzero.bravedns.util.UIUtils.htmlToSpannedText
@@ -50,11 +52,7 @@ import kotlinx.coroutines.withContext
 import org.koin.android.ext.android.inject
 
 class AppDomainRulesBottomSheet : BaseBottomSheetDialogFragment(), WireguardListBtmSheet.WireguardDismissListener  {
-    private var _binding: BottomSheetAppConnectionsBinding? = null
-
-    private val b
-        get() = checkNotNull(_binding)
-        { "Binding accessed outside of view lifecycle" }
+    private val b = AppRuleSheetState()
 
     private val persistentState by inject<PersistentState>()
     private val eventLogger by inject<EventLogger>()
@@ -91,19 +89,13 @@ class AppDomainRulesBottomSheet : BaseBottomSheetDialogFragment(), WireguardList
         position = pos
     }
 
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View {
-        _binding = BottomSheetAppConnectionsBinding.inflate(inflater, container, false)
-        return b.root
-    }
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
+        androidx.compose.ui.platform.ComposeView(requireContext()).apply {
+            setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { RethinkTheme { AppRuleSheetContent(b) } }
+        }
 
-    override fun onDestroyView() {
-        super.onDestroyView()
-        _binding = null
-    }
+
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -185,8 +177,15 @@ class AppDomainRulesBottomSheet : BaseBottomSheetDialogFragment(), WireguardList
     private fun setRulesUi() {
         io {
             // no need to send port number for the app info screen
+            val universalRule = DomainRulesManager.status(domain, UID_EVERYBODY)
             domainRule = DomainRulesManager.status(domain, uid)
-            Logger.d(LOG_TAG_FIREWALL, "$TAG set selection of ip: $domain, ${domainRule.id}")
+            val isUniversalOnly =
+                domainRule == DomainRulesManager.Status.NONE &&
+                    universalRule != DomainRulesManager.Status.NONE
+            Logger.d(
+                LOG_TAG_FIREWALL,
+                "$TAG set selection of domain: $domain, ${domainRule.id}, universal: $universalRule"
+            )
             uiCtx {
                 when (domainRule) {
                     DomainRulesManager.Status.TRUST -> {
@@ -196,9 +195,15 @@ class AppDomainRulesBottomSheet : BaseBottomSheetDialogFragment(), WireguardList
                         enableBlockUi()
                     }
                     DomainRulesManager.Status.NONE -> {
-                        noRuleUi()
+                        when (universalRule) {
+                            DomainRulesManager.Status.BLOCK -> enableBlockUi()
+                            DomainRulesManager.Status.TRUST -> enableTrustUi()
+                            DomainRulesManager.Status.NONE -> noRuleUi()
+                        }
                     }
                 }
+                b.bsacUniversalRuleHint.visibility =
+                    if (isUniversalOnly) View.VISIBLE else View.GONE
             }
         }
     }
@@ -214,23 +219,23 @@ class AppDomainRulesBottomSheet : BaseBottomSheetDialogFragment(), WireguardList
     private fun initializeClickListeners() {
 
         b.blockIcon.setOnClickListener {
-            if (domainRule == DomainRulesManager.Status.BLOCK) {
-                applyDomainRule(DomainRulesManager.Status.NONE)
-                noRuleUi()
-            } else {
-                applyDomainRule(DomainRulesManager.Status.BLOCK)
-                enableBlockUi()
-            }
+            applyDomainRule(
+                if (domainRule == DomainRulesManager.Status.BLOCK) {
+                    DomainRulesManager.Status.NONE
+                } else {
+                    DomainRulesManager.Status.BLOCK
+                }
+            )
         }
 
         b.trustIcon.setOnClickListener {
-            if (domainRule == DomainRulesManager.Status.TRUST) {
-                applyDomainRule(DomainRulesManager.Status.NONE)
-                noRuleUi()
-            } else {
-                applyDomainRule(DomainRulesManager.Status.TRUST)
-                enableTrustUi()
-            }
+            applyDomainRule(
+                if (domainRule == DomainRulesManager.Status.TRUST) {
+                    DomainRulesManager.Status.NONE
+                } else {
+                    DomainRulesManager.Status.TRUST
+                }
+            )
         }
 
         b.chooseProxyRl.setOnClickListener {
@@ -282,6 +287,8 @@ class AppDomainRulesBottomSheet : BaseBottomSheetDialogFragment(), WireguardList
                 DomainRulesManager.DomainType.DOMAIN,
                 status
             )
+            // refresh after the write lands so inherited universal rules and the hint reflect
+            setRulesUi()
         }
         logEvent("Domain rule applied: $domain, $uid, ${status.name}")
     }
@@ -319,7 +326,7 @@ class AppDomainRulesBottomSheet : BaseBottomSheetDialogFragment(), WireguardList
     }
 
     private fun logEvent(details: String) {
-        eventLogger.log(EventType.FW_RULE_MODIFIED, Severity.LOW, "App domain rule", EventSource.UI, false, details)
+        eventLogger.log(EventType.FW_RULE_MODIFIED, Severity.LOW, "App domain rule", EventSource.UI, true, details)
     }
 
     private fun io(f: suspend () -> Unit) {

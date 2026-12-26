@@ -20,25 +20,33 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.celzero.bravedns.R
+import androidx.paging.LoadState
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
+import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import com.celzero.bravedns.database.ConnectionTracker
 import com.celzero.bravedns.database.ConnectionTrackerDAO
+import com.celzero.bravedns.tv.ui.common.Surface
 import com.celzero.bravedns.tv.ui.common.TvScreenScaffold
+import com.celzero.bravedns.tv.ui.theme.TvColors
+import com.celzero.bravedns.tv.ui.theme.TvShapes
+import com.celzero.bravedns.tv.ui.theme.TvSpacing
+import com.celzero.bravedns.tv.ui.theme.TvSurfaceStyles
 import org.koin.compose.koinInject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -79,100 +87,171 @@ fun StatsDetailScreen(value: String, kind: StatsDetailKind) {
     val items = pager.flow.collectAsLazyPagingItems()
 
     TvScreenScaffold(
-        title = value.ifBlank { kind.fallbackTitle },
-        subtitle = "Recent connections — ${kind.subtitle}.",
+        title = value.ifBlank { stringResource(kind.fallbackTitleRes) },
+        subtitle = stringResource(R.string.tv_stats_detail_subtitle_fmt, stringResource(kind.subtitleRes)),
     ) {
-        if (items.itemCount == 0) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = 32.dp),
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                Text(
-                    text = "No connections logged for this ${kind.noun} yet.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-            }
-            return@TvScreenScaffold
-        }
+        // Column keeps the banner from stacking over the content Box
+        Column(modifier = Modifier.fillMaxSize()) {
+            BackHintBanner()
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            items(
-                count = items.itemCount,
-                key = items.itemKey { "${it.id}" },
-            ) { i ->
-                items[i]?.let { ConnRow(it) }
+            val isLoading = items.loadState.refresh is LoadState.Loading
+            if (items.itemCount == 0 && !isLoading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(top = 32.dp),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.tv_stats_detail_empty_fmt,
+                            stringResource(kind.nounRes),
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
+            } else if (items.itemCount == 0) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(top = 32.dp),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Text(
+                        text = stringResource(R.string.tv_stats_detail_loading),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(
+                        count = items.itemCount,
+                        key = items.itemKey { "${it.id}" },
+                    ) { i ->
+                        items[i]?.let { ConnRow(it) }
+                    }
+                }
             }
         }
     }
 }
 
 enum class StatsDetailKind(
-    val fallbackTitle: String,
-    val subtitle: String,
-    val noun: String,
+    @androidx.annotation.StringRes val fallbackTitleRes: Int,
+    @androidx.annotation.StringRes val subtitleRes: Int,
+    @androidx.annotation.StringRes val nounRes: Int,
 ) {
-    DOMAIN("(unknown domain)", "newest first", "domain"),
-    IP("(unknown ip)", "newest first", "address"),
+    DOMAIN(
+        R.string.tv_unknown_domain,
+        R.string.tv_stats_detail_newest_first,
+        R.string.tv_rules_noun_domain,
+    ),
+    IP(
+        R.string.tv_unknown_ip,
+        R.string.tv_stats_detail_newest_first,
+        R.string.tv_stats_detail_noun_address,
+    ),
 }
 
-private val ConnTimeFmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
+private val ConnTimeFmt = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
+}
 
+/** Tag-style reminder that Back exits the drill-down (same family as RulesScreen's scope tag). */
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun BackHintBanner() {
+    androidx.tv.material3.Surface(
+        shape = TvShapes.Small,
+        colors = SurfaceDefaults.colors(
+            containerColor = TvColors.SurfaceContainerLow,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
+        border = TvSurfaceStyles.cardBorder(TvShapes.Small),
+        modifier = Modifier.padding(bottom = TvSpacing.RowGap),
+    ) {
+        Text(
+            text = stringResource(R.string.tv_stats_detail_back_hint),
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun ConnRow(c: ConnectionTracker) {
     val blocked = c.isBlocked
-    val bg = if (blocked) {
-        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.18f)
-    } else {
-        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(bg, RoundedCornerShape(8.dp))
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+    Surface(
+        onClick = { /* center-click has no side effect; rows exist for focus/highlight */ },
+        shape = TvSurfaceStyles.interactiveShape(shape = TvShapes.Small),
+        colors = TvSurfaceStyles.rowColors(
+            container = TvColors.SurfaceContainer,
+            content = MaterialTheme.colorScheme.onSurface,
+        ),
+        border = TvSurfaceStyles.interactiveBorder(shape = TvShapes.Small),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = requireNotNull(ConnTimeFmt.get()).format(Date(c.timeStamp)),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.width(132.dp),
+                )
+                Spacer(Modifier.width(TvSpacing.RowGap))
+                Box(
+                    modifier = Modifier
+                        .background(
+                            if (blocked) TvColors.ErrorContainer else TvColors.SuccessContainer,
+                            TvShapes.ExtraSmall,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (blocked) R.string.lbl_blocked else R.string.lbl_allowed,
+                        ).uppercase(),
+                        color = if (blocked) TvColors.OnErrorContainer else TvColors.OnSuccessContainer,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(Modifier.width(TvSpacing.GroupGap))
+                Text(
+                    text = c.appName.ifBlank { stringResource(R.string.app_id_uid_only, c.uid) },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            val ipPort = "${c.ipAddress}:${c.port}"
+            val dns = c.dnsQuery?.takeIf { it.isNotBlank() }
             Text(
-                text = ConnTimeFmt.format(Date(c.timeStamp)),
+                text = if (dns != null) "$dns → $ipPort" else ipPort,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                modifier = Modifier.width(130.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (blocked) "BLOCKED" else "ALLOWED",
-                color = if (blocked) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    MaterialTheme.colorScheme.primary
-                },
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                modifier = Modifier.width(72.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = c.appName.ifBlank { "uid ${c.uid}" },
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth(),
             )
         }
-        val ipPort = "${c.ipAddress}:${c.port}"
-        val dns = c.dnsQuery?.takeIf { it.isNotBlank() }
-        Text(
-            text = if (dns != null) "$dns → $ipPort" else ipPort,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
